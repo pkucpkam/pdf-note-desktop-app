@@ -17,8 +17,9 @@ import { usePdfStore } from "../store/pdfStore";
  *   Ctrl+Z         — undo
  *   Ctrl+Shift+Z   — redo
  *   Ctrl+O         — open file (handled in App.tsx — not duplicated here)
+ *   Ctrl+S         — save file
  */
-export function useKeyboardShortcuts(onOpenFile?: () => void) {
+export function useKeyboardShortcuts(onOpenFile?: () => void, onSaveFile?: () => void) {
   const {
     cycleTool,
     setColorByKey,
@@ -120,6 +121,13 @@ export function useKeyboardShortcuts(onOpenFile?: () => void) {
         return;
       }
 
+      // Ctrl+S — save file
+      if (e.ctrlKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        onSaveFile?.();
+        return;
+      }
+
       // Don't handle other ctrl combos
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
@@ -170,5 +178,6 @@ export function useKeyboardShortcuts(onOpenFile?: () => void) {
     handleRedo,
     handleDelete,
     onOpenFile,
+    onSaveFile,
   ]);
 }

@@ -1,9 +1,12 @@
 import { create } from "zustand";
+import { getOrCreateFileId } from "../lib/db";
 
 // ─── Types ────────────────────────────────────────────────────────────
 export interface PdfState {
   /** Absolute path of the currently open PDF file */
   filePath: string | null;
+  /** Database ID of the file for annotations */
+  fileId: number | null;
   /** Total number of pages in the PDF */
   totalPages: number;
   /** 1-based index of the page currently visible in the viewport */
@@ -26,11 +29,17 @@ const MAX_SCALE = 5.0;
 
 export const usePdfStore = create<PdfState>((set) => ({
   filePath: null,
+  fileId: null,
   totalPages: 0,
   currentPage: 1,
   scale: 1.0, // will be overridden to fit-width on first render
 
-  setFilePath: (path) => set({ filePath: path, currentPage: 1, totalPages: 0 }),
+  setFilePath: (path) => {
+    set({ filePath: path, currentPage: 1, totalPages: 0, fileId: null });
+    if (path) {
+      getOrCreateFileId(path).then(id => set({ fileId: id })).catch(console.error);
+    }
+  },
   setTotalPages: (n) => set({ totalPages: n }),
   setCurrentPage: (n) => set({ currentPage: n }),
   setScale: (s) => set({ scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)) }),

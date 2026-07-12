@@ -2,10 +2,13 @@ import { useEffect, useRef } from "react";
 import { Canvas as FabricCanvas } from "fabric";
 import { useAnnotationStore } from "../store/annotationStore";
 import { useToolStore } from "../store/toolStore";
+import { usePdfStore } from "../store/pdfStore";
 
 interface AnnotationCanvasProps {
   /** 1-based page number — used as the registry key in the annotation store */
   pageNumber: number;
+  /** The current zoom scale factor of the PDF */
+  scale: number;
   /**
    * CSS logical width of the PDF page canvas (in pixels, no devicePixelRatio applied).
    * The fabric canvas will match this exactly so strokes align with PDF content.
@@ -37,6 +40,7 @@ interface AnnotationCanvasProps {
  */
 const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
   pageNumber,
+  scale,
   cssWidth,
   cssHeight,
 }) => {
@@ -45,9 +49,11 @@ const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
   // Fabric.Canvas instance — kept in a ref so resize effect can access it
   const fabricRef = useRef<FabricCanvas | null>(null);
 
-  const { registerCanvas, unregisterCanvas } = useAnnotationStore();
+  const { registerCanvas, unregisterCanvas, triggerSave } = useAnnotationStore();
   // Read isPanning to disable pointer events during Space-hold pan
   const isPanning = useToolStore((s) => s.isPanning);
+  // Database file ID for saving annotations
+  const fileId = usePdfStore((s) => s.fileId);
 
   // ── Mount: initialise fabric.Canvas ────────────────────────────────
   useEffect(() => {
@@ -68,6 +74,9 @@ const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
       width: cssWidth,
       height: cssHeight,
     });
+    
+    // Set initial zoom so drawing coordinates are always normalized to scale=1.0
+    fc.setZoom(scale);
 
     fabricRef.current = fc;
     registerCanvas(pageNumber, fc);
@@ -81,15 +90,41 @@ const AnnotationCanvas: React.FC<AnnotationCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageNumber]);
 
+  // ── Auto-save: listen to fabric events ─────────────────────────────
+  useEffect(() => {
+    const fc = fabricRef.current;
+    if (!fc || fileId === null) return;
+
+    const handleSave = () => {
+      // Serialize fabric canvas to JSON string
+      const json = JSON.stringify(fc.toJSON());
+      triggerSave(fileId, pageNumber, json);
+    };
+
+    fc.on("object:added", handleSave);
+    fc.on("object:modified", handleSave);
+    fc.on("object:removed", handleSave);
+    fc.on("path:created", handleSave);
+
+    return () => {
+      fc.off("object:added", handleSave);
+      fc.off("object:modified", handleSave);
+      fc.off("object:removed", handleSave);
+      fc.off("path:created", handleSave);
+    };
+  }, [fileId, pageNumber, triggerSave]);
+
   // ── Resize: update fabric canvas dimensions when page scale changes ─
   useEffect(() => {
     const fc = fabricRef.current;
     if (!fc || cssWidth === 0 || cssHeight === 0) return;
 
-    // setDimensions keeps existing objects and just adjusts the viewport
+    // setDimensions keeps existing objects and just adjusts the viewport element
     fc.setDimensions({ width: cssWidth, height: cssHeight });
+    // setZoom scales the internal fabric coordinate system to match the PDF
+    fc.setZoom(scale);
     fc.renderAll();
-  }, [cssWidth, cssHeight]);
+  }, [cssWidth, cssHeight, scale]);
 
   return (
     /*

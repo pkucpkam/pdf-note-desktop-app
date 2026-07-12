@@ -144,6 +144,7 @@ const PdfPage: React.FC<PdfPageProps> = ({
       {cssSize.width > 0 && (
         <AnnotationCanvas
           pageNumber={pageNumber}
+          scale={scale}
           cssWidth={cssSize.width}
           cssHeight={cssSize.height}
         />

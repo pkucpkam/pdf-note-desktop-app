@@ -18,6 +18,7 @@
     "fs:scope-download-recursive",
     "fs:scope-desktop-recursive",
     "fs:scope-document-recursive",
-    "fs:scope-appdata-recursive"
+    "fs:scope-appdata-recursive",
+    "sql:default"
   ]
 }

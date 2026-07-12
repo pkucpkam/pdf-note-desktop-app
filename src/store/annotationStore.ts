@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { Canvas as FabricCanvas } from "fabric";
+import { saveAnnotation } from "../lib/db";
 
 // ─── Types ────────────────────────────────────────────────────────────
 interface AnnotationStore {
@@ -17,7 +18,13 @@ interface AnnotationStore {
 
   /** Get the fabric.Canvas for a specific page (returns undefined if not mounted) */
   getCanvas: (pageNumber: number) => FabricCanvas | undefined;
+  
+  /** Trigger a debounced save for a specific page */
+  triggerSave: (fileId: number, pageNumber: number, canvasJson: string) => void;
 }
+
+// Module-level timeout registry for debouncing per page
+const saveTimeouts = new Map<number, number>();
 
 export const useAnnotationStore = create<AnnotationStore>((set, get) => ({
   canvases: new Map(),
@@ -42,4 +49,19 @@ export const useAnnotationStore = create<AnnotationStore>((set, get) => ({
     }),
 
   getCanvas: (pageNumber) => get().canvases.get(pageNumber),
+  
+  triggerSave: (fileId, pageNumber, canvasJson) => {
+    if (saveTimeouts.has(pageNumber)) {
+      clearTimeout(saveTimeouts.get(pageNumber)!);
+    }
+    
+    const timeoutId = window.setTimeout(() => {
+      saveAnnotation(fileId, pageNumber, canvasJson).catch(err => {
+        console.error(`Failed to save annotation for page ${pageNumber}:`, err);
+      });
+      saveTimeouts.delete(pageNumber);
+    }, 1000);
+    
+    saveTimeouts.set(pageNumber, timeoutId);
+  }
 }));

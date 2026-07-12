@@ -1,4 +1,4 @@
-import { useRef, useCallback } from "react";
+import { useRef, useCallback, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { usePdfStore } from "./store/pdfStore";
 import { useToolStore } from "./store/toolStore";
@@ -7,6 +7,8 @@ import Sidebar from "./components/Sidebar";
 import FloatingToolbar from "./components/FloatingToolbar";
 import { useToolHandlers } from "./hooks/useToolHandlers";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { useAnnotationStore } from "./store/annotationStore";
+import { bakeAnnotationsToPdf } from "./lib/pdfExport";
 
 // ─── Zoom display helper ─────────────────────────────────────────────
 function formatZoom(scale: number): string {
@@ -18,6 +20,9 @@ function App() {
   const { filePath, setFilePath, currentPage, totalPages, scale, zoomBy } =
     usePdfStore();
   const { activeTool, isPanning, color } = useToolStore();
+  const canvases = useAnnotationStore((s) => s.canvases);
+  
+  const [isSaving, setIsSaving] = useState(false);
 
   // Ref to PdfViewer's scrollToPage function (set by PdfViewer on mount)
   const scrollToPageRef = useRef<((n: number) => void) | null>(null);
@@ -37,11 +42,27 @@ function App() {
     }
   }, [setFilePath]);
 
+  // ── Save file dialog & Bake PDF ────────────────────────────────────
+  const handleSaveFile = useCallback(async () => {
+    if (!filePath) return;
+    try {
+      setIsSaving(true);
+      // Overwrite the original file directly
+      await bakeAnnotationsToPdf(filePath, filePath, canvases);
+      alert("Đã ghi đè nét vẽ vào file PDF thành công!");
+    } catch (err) {
+      console.error("[App] Failed to save PDF:", err);
+      alert("Lỗi khi lưu PDF: " + String(err));
+    } finally {
+      setIsSaving(false);
+    }
+  }, [filePath, canvases]);
+
   // ── Activate tool system & keyboard shortcuts ─────────────────────
   // useToolHandlers installs fabric event handlers based on activeTool
   useToolHandlers();
   // useKeyboardShortcuts handles Q/W/E/R/T/V, 1-9, [ ], Space, Ctrl+Z, etc.
-  useKeyboardShortcuts(handleOpenFile);
+  useKeyboardShortcuts(handleOpenFile, handleSaveFile);
 
   // ── Sidebar thumbnail click → scroll to page ──────────────────────
   const handleSidebarPageClick = useCallback((n: number) => {
@@ -203,8 +224,8 @@ function App() {
             </>
           )}
           <span className="flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-ok animate-pulse-soft" />
-            Ready
+            <span className={`w-1.5 h-1.5 rounded-full ${isSaving ? 'bg-accent-400 animate-spin' : 'bg-ok animate-pulse-soft'}`} />
+            {isSaving ? "Saving..." : "Ready"}
           </span>
         </div>
       </footer>
