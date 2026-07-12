@@ -5,6 +5,7 @@ import { useAnnotationStore } from "../store/annotationStore";
 import { useToolStore } from "../store/toolStore";
 import { buildPenPath, buildHighlightPath, buildShape } from "../utils/drawingUtils";
 import type { Tool } from "../store/toolStore";
+import { CURSOR_PEN, CURSOR_HIGHLIGHT, CURSOR_ERASER } from "../lib/cursors";
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 function serializeCanvas(canvas: FabricCanvas): string {
@@ -30,9 +31,9 @@ function applyCanvasMode(canvas: FabricCanvas, tool: Tool, isPanning: boolean) {
   });
 
   const cursors: Record<Tool, string> = {
-    pen: "crosshair",
-    highlight: "crosshair",
-    eraser: "cell",
+    pen: CURSOR_PEN,
+    highlight: CURSOR_HIGHLIGHT,
+    eraser: CURSOR_ERASER,
     shape: "crosshair",
     text: "text",
     select: "default",

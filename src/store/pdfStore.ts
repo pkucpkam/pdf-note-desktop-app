@@ -1,7 +1,13 @@
 import { create } from "zustand";
 import { getOrCreateFileId } from "../lib/db";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 
 // ─── Types ────────────────────────────────────────────────────────────
+export interface PageSize {
+  width: number;
+  height: number;
+}
+
 export interface PdfState {
   /** Absolute path of the currently open PDF file */
   filePath: string | null;
@@ -14,6 +20,19 @@ export interface PdfState {
   /** Zoom scale factor (1.0 = 100%, fit-to-width is calculated dynamically) */
   scale: number;
 
+  /**
+   * Shared PDFDocumentProxy — loaded once, used by both PdfViewer and Sidebar.
+   * Avoids reading the file twice over Tauri IPC.
+   */
+  pdfDocument: PDFDocumentProxy | null;
+
+  /**
+   * Pre-calculated natural (scale=1.0) page dimensions for all pages.
+   * Available immediately after document load, before any rendering.
+   * Used to set correct placeholder heights in the virtual list (no layout shift).
+   */
+  pageSizes: PageSize[];
+
   // ── Actions ──────────────────────────────────────────────────────────
   setFilePath: (path: string | null) => void;
   setTotalPages: (n: number) => void;
@@ -21,6 +40,10 @@ export interface PdfState {
   setScale: (s: number) => void;
   /** Multiply current scale by a factor (used for zoom in/out) */
   zoomBy: (factor: number) => void;
+  /** Store the loaded PDFDocumentProxy so both viewer and sidebar can share it */
+  setPdfDocument: (doc: PDFDocumentProxy | null) => void;
+  /** Store pre-calculated page sizes */
+  setPageSizes: (sizes: PageSize[]) => void;
 }
 
 // Min / max zoom bounds
@@ -33,11 +56,21 @@ export const usePdfStore = create<PdfState>((set) => ({
   totalPages: 0,
   currentPage: 1,
   scale: 1.0, // will be overridden to fit-width on first render
+  pdfDocument: null,
+  pageSizes: [],
 
   setFilePath: (path) => {
-    set({ filePath: path, currentPage: 1, totalPages: 0, fileId: null });
+    // Clear old document when opening a new file
+    set({
+      filePath: path,
+      currentPage: 1,
+      totalPages: 0,
+      fileId: null,
+      pdfDocument: null,
+      pageSizes: [],
+    });
     if (path) {
-      getOrCreateFileId(path).then(id => set({ fileId: id })).catch(console.error);
+      getOrCreateFileId(path).then((id) => set({ fileId: id })).catch(console.error);
     }
   },
   setTotalPages: (n) => set({ totalPages: n }),
@@ -47,4 +80,6 @@ export const usePdfStore = create<PdfState>((set) => ({
     set((state) => ({
       scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, state.scale * factor)),
     })),
+  setPdfDocument: (doc) => set({ pdfDocument: doc }),
+  setPageSizes: (sizes) => set({ pageSizes: sizes }),
 }));

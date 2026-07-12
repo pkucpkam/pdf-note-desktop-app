@@ -5,14 +5,18 @@ import React, {
   useCallback,
   useLayoutEffect,
 } from "react";
-import type { PDFPageProxy } from "pdfjs-dist";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { pdfjsLib } from "../lib/pdfWorker";
 import { readFile } from "@tauri-apps/plugin-fs";
 import { usePdfStore } from "../store/pdfStore";
+import { lruPageCache } from "../lib/lruPageCache";
 import PdfPage from "./PdfPage";
 
 // Gap between pages in pixels
 const PAGE_GAP = 16;
+
+// Number of pages to render above/below the visible area
+const OVERSCAN = 2;
 
 interface PdfViewerProps {
   /** Absolute path to the PDF file on disk */
@@ -22,51 +26,78 @@ interface PdfViewerProps {
 }
 
 /**
- * PdfViewer — loads a PDF from disk and renders all pages in a
- * continuous-scroll vertical layout using pdfjs-dist.
+ * PdfViewer — loads a PDF from disk and renders it with virtualized/windowed
+ * rendering so only the pages in the viewport (+ OVERSCAN) are mounted.
+ *
+ * Key optimisations vs. the original:
+ *  1. @tanstack/react-virtual — only ~5-7 <PdfPage> DOM nodes at any time.
+ *  2. pageSizes pre-calculated before any rendering — no layout shift.
+ *  3. PDFDocumentProxy stored in pdfStore — shared with Sidebar (one file read).
+ *  4. LRU bitmap cache — pages that scroll back in paint instantly.
+ *  5. page.cleanup() called when PdfPage unmounts (via prop callback).
  */
 const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
-  const { scale, setScale, setTotalPages, setCurrentPage } = usePdfStore();
+  const {
+    scale,
+    setScale,
+    setTotalPages,
+    setCurrentPage,
+    pdfDocument,
+    setPdfDocument,
+    pageSizes,
+    setPageSizes,
+  } = usePdfStore();
 
-  const [pages, setPages] = useState<PDFPageProxy[]>([]);
-  const [containerWidth, setContainerWidth] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
 
-  // ── Load PDF from disk ────────────────────────────────────────────────
+  // ── Load PDF from disk — once per filePath ───────────────────────────
   useEffect(() => {
     let cancelled = false;
     setIsLoading(true);
     setLoadError(null);
-    setPages([]);
+    // Clear old document/sizes immediately
+    setPdfDocument(null);
+    setPageSizes([]);
+    lruPageCache.clear();
 
     (async () => {
       try {
-        // Read the PDF file bytes via Tauri fs plugin
+        // Read the entire PDF file via Tauri fs plugin.
+        // The resulting bytes are stored in pdfStore so the Sidebar can reuse
+        // the same PDFDocumentProxy — no second readFile() call needed.
         const bytes = await readFile(filePath);
         if (cancelled) return;
 
-        // Load PDF document with pdfjs
         const doc = await pdfjsLib.getDocument({
           data: bytes,
-          // Disable range requests — we already have the full file
+          // We loaded the full file; disable chunked fetching.
           disableRange: true,
           disableStream: true,
         }).promise;
-        if (cancelled) return;
+        if (cancelled) { doc.cleanup(); return; }
 
         setTotalPages(doc.numPages);
 
-        // Load all page proxies (lightweight — no rendering yet)
-        const pageProxies: PDFPageProxy[] = [];
-        for (let i = 1; i <= doc.numPages; i++) {
-          const p = await doc.getPage(i);
-          if (cancelled) { p.cleanup(); return; }
-          pageProxies.push(p);
-        }
-        setPages(pageProxies);
+        // Pre-calculate natural (scale=1.0) dimensions for ALL pages.
+        // This is purely metadata — no pixels are rendered here.
+        // The virtual list needs accurate sizes to compute scroll height upfront.
+        const sizes = await Promise.all(
+          Array.from({ length: doc.numPages }, async (_, i) => {
+            const page = await doc.getPage(i + 1);
+            const vp = page.getViewport({ scale: 1.0 });
+            // Do NOT call page.cleanup() here — pdfjs caches the page proxy
+            // internally and we need it later for rendering.
+            return { width: vp.width, height: vp.height };
+          })
+        );
+        if (cancelled) { doc.cleanup(); return; }
+
+        setPageSizes(sizes);
+        setPdfDocument(doc);
         setIsLoading(false);
       } catch (err) {
         if (!cancelled) {
@@ -80,28 +111,26 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
     return () => {
       cancelled = true;
     };
-  }, [filePath, setTotalPages]);
+  }, [filePath, setTotalPages, setPdfDocument, setPageSizes]);
 
-  // ── Fit-to-width on first load and container resize ──────────────────
+  // ── Track container width for fit-to-width ───────────────────────────
   useLayoutEffect(() => {
     if (!containerRef.current) return;
     const ro = new ResizeObserver((entries) => {
-      const width = entries[0].contentRect.width;
-      setContainerWidth(width);
+      setContainerWidth(entries[0].contentRect.width);
     });
     ro.observe(containerRef.current);
     return () => ro.disconnect();
   }, []);
 
-  // When container width or first page changes, calculate fit-to-width scale
+  // When container width or first page size changes, compute fit-to-width scale
   useEffect(() => {
-    if (!pages.length || !containerWidth) return;
-    const firstPage = pages[0];
-    const naturalWidth = firstPage.getViewport({ scale: 1.0 }).width;
-    // Subtract padding (2×24px) from available width
+    if (!pageSizes.length || !containerWidth) return;
+    const naturalWidth = pageSizes[0].width;
+    // Subtract 2×24px padding
     const fitScale = (containerWidth - 48) / naturalWidth;
     setScale(fitScale);
-  }, [pages, containerWidth, setScale]);
+  }, [pageSizes, containerWidth, setScale]);
 
   // ── Zoom via Ctrl+Wheel ───────────────────────────────────────────────
   const { zoomBy } = usePdfStore();
@@ -109,17 +138,15 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
     (e: React.WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      // Zoom in/out by 10% per scroll step
       const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
       zoomBy(factor);
     },
     [zoomBy]
   );
 
-  // ── Keyboard zoom (+/-) ───────────────────────────────────────────────
+  // ── Keyboard zoom (+/-/0) ─────────────────────────────────────────────
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      // Only intercept when no input is focused
       if (document.activeElement?.tagName === "INPUT") return;
       if (e.ctrlKey && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
@@ -129,19 +156,40 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
         zoomBy(1 / 1.1);
       } else if (e.ctrlKey && e.key === "0") {
         e.preventDefault();
-        // Re-trigger fit-to-width by resetting via the container width effect
-        if (pages.length && containerWidth) {
-          const naturalWidth = pages[0].getViewport({ scale: 1.0 }).width;
-          setScale((containerWidth - 48) / naturalWidth);
+        if (pageSizes.length && containerWidth) {
+          setScale((containerWidth - 48) / pageSizes[0].width);
         }
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [zoomBy, pages, containerWidth, setScale]);
+  }, [zoomBy, pageSizes, containerWidth, setScale]);
 
-  // ── Page visibility tracking (IntersectionObserver via PdfPage) ───────
-  // Track which pages are currently visible; pick the most-visible one
+  // ── Virtualizer setup ─────────────────────────────────────────────────
+  const rowVirtualizer = useVirtualizer({
+    count: pageSizes.length,
+    getScrollElement: () => containerRef.current,
+    // estimateSize returns the full rendered height for each page index,
+    // including the gap. Since pageSizes are at scale=1.0 we scale them here.
+    estimateSize: (index) => {
+      const ps = pageSizes[index];
+      if (!ps) return 800 + PAGE_GAP;
+      return Math.floor(ps.height * scale) + PAGE_GAP;
+    },
+    // Number of pages to render outside the visible area
+    overscan: OVERSCAN,
+    // Padding at top and bottom of the list (matches the py-6 wrapper)
+    paddingStart: 24,
+    paddingEnd: 24,
+  });
+
+  // Re-measure all items whenever scale changes so the virtual list
+  // knows the new heights immediately.
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [scale, rowVirtualizer]);
+
+  // ── Current page tracking via IntersectionObserver on virtual items ───
   const visiblePages = useRef<Set<number>>(new Set());
   const handlePageVisibility = useCallback(
     (pageNumber: number, isVisible: boolean) => {
@@ -150,7 +198,6 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
       } else {
         visiblePages.current.delete(pageNumber);
       }
-      // Update current page to the smallest visible page number
       if (visiblePages.current.size > 0) {
         setCurrentPage(Math.min(...visiblePages.current));
       }
@@ -158,15 +205,15 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
     [setCurrentPage]
   );
 
-  // ── Scroll to a specific page (used by sidebar thumbnails) ───────────
-  const scrollToPage = useCallback((pageNumber: number) => {
-    const el = containerRef.current?.querySelector(
-      `[data-page="${pageNumber}"]`
-    ) as HTMLElement | null;
-    el?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+  // ── Scroll to page (exposed to parent via ref) ────────────────────────
+  const scrollToPage = useCallback(
+    (pageNumber: number) => {
+      // pageNumber is 1-based; virtualizer uses 0-based index
+      rowVirtualizer.scrollToIndex(pageNumber - 1, { align: "start", behavior: "smooth" });
+    },
+    [rowVirtualizer]
+  );
 
-  // Expose scrollToPage to parent via ref
   useEffect(() => {
     if (scrollToPageRef) scrollToPageRef.current = scrollToPage;
   }, [scrollToPage, scrollToPageRef]);
@@ -191,26 +238,70 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
     );
   }
 
+  if (!pdfDocument || !pageSizes.length) {
+    // Document loaded but sizes not ready yet (very brief transitional state)
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center gap-3">
+        <div className="w-8 h-8 rounded-full border-2 border-accent-400/30 border-t-accent-400 animate-spin" />
+        <p className="text-white/40 text-sm">Preparing pages…</p>
+      </div>
+    );
+  }
+
+  const totalSize = rowVirtualizer.getTotalSize();
+  const virtualItems = rowVirtualizer.getVirtualItems();
+
   return (
     <div
       ref={containerRef}
       className="flex-1 overflow-y-auto overflow-x-auto bg-surface-950 scrollbar-thin"
       onWheel={handleWheel}
     >
-      {/* Center all pages vertically with consistent padding */}
-      <div
-        className="flex flex-col items-center py-6"
-        style={{ gap: PAGE_GAP }}
-      >
-        {pages.map((page, idx) => (
-          <PdfPage
-            key={idx}
-            page={page}
-            scale={scale}
-            pageNumber={idx + 1}
-            onVisibilityChange={handlePageVisibility}
-          />
-        ))}
+      {/*
+       * The outer div is sized to the full virtual scroll height so the
+       * browser scrollbar behaves correctly for the entire document.
+       * The inner div translates to the correct vertical offset so only
+       * the visible virtual items are painted at their true positions.
+       */}
+      <div style={{ height: totalSize, width: "100%", position: "relative" }}>
+        <div
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            width: "100%",
+            transform: `translateY(${virtualItems[0]?.start ?? 0}px)`,
+          }}
+        >
+          {virtualItems.map((virtualRow) => {
+            const pageIndex = virtualRow.index;
+            const pageNumber = pageIndex + 1;
+            const ps = pageSizes[pageIndex];
+
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                ref={rowVirtualizer.measureElement}
+                // Each row has bottom padding equal to PAGE_GAP so gaps between
+                // pages are included in the measured height.
+                style={{ paddingBottom: PAGE_GAP }}
+                className="flex justify-center"
+              >
+                {pdfDocument && (
+                  <PdfPage
+                    pdfDocument={pdfDocument}
+                    pageNumber={pageNumber}
+                    scale={scale}
+                    naturalWidth={ps.width}
+                    naturalHeight={ps.height}
+                    onVisibilityChange={handlePageVisibility}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

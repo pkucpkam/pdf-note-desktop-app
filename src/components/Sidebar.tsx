@@ -1,35 +1,37 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
-import type { PDFDocumentProxy } from "pdfjs-dist";
-import { pdfjsLib } from "../lib/pdfWorker";
 import { usePdfStore } from "../store/pdfStore";
 
 // Thumbnail width in pixels (height is proportional)
 const THUMB_WIDTH = 160;
 
 interface ThumbnailProps {
-  doc: PDFDocumentProxy;
   pageNumber: number;
+  totalPages: number;
   isActive: boolean;
   onClick: (n: number) => void;
 }
 
 /**
  * Renders a single thumbnail for one PDF page.
+ * Uses the shared PDFDocumentProxy from pdfStore — no separate file read.
  * Uses a small offscreen canvas to generate the preview.
  */
 const Thumbnail: React.FC<ThumbnailProps> = ({
-  doc,
   pageNumber,
   isActive,
   onClick,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [rendered, setRendered] = useState(false);
+  // Read the shared document from the store
+  const pdfDocument = usePdfStore((s) => s.pdfDocument);
 
   useEffect(() => {
+    if (!pdfDocument) return;
     let cancelled = false;
+
     (async () => {
-      const page = await doc.getPage(pageNumber);
+      const page = await pdfDocument.getPage(pageNumber);
       if (cancelled) { page.cleanup(); return; }
 
       const naturalVp = page.getViewport({ scale: 1.0 });
@@ -57,7 +59,7 @@ const Thumbnail: React.FC<ThumbnailProps> = ({
     })();
 
     return () => { cancelled = true; };
-  }, [doc, pageNumber]);
+  }, [pdfDocument, pageNumber]);
 
   return (
     <button
@@ -116,45 +118,19 @@ interface SidebarProps {
 
 /**
  * Sidebar showing PDF page thumbnails.
- * Loads the PDF document independently using pdfjs (lightweight, no main thread rendering).
+ * Uses the shared PDFDocumentProxy from pdfStore instead of loading the PDF
+ * a second time — saves one readFile() IPC call and one pdfjs document parse.
  */
 const Sidebar: React.FC<SidebarProps> = ({ onPageClick }) => {
-  const { filePath, totalPages, currentPage } = usePdfStore();
-  const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
-
-  // Load document proxy when file path changes
-  useEffect(() => {
-    if (!filePath) { setDoc(null); return; }
-
-    let cancelled = false;
-    (async () => {
-      try {
-        // Import here to avoid circular dependency with PdfViewer
-        const { readFile } = await import("@tauri-apps/plugin-fs");
-        const bytes = await readFile(filePath);
-        if (cancelled) return;
-
-        const pdfDoc = await pdfjsLib.getDocument({
-          data: bytes,
-          disableRange: true,
-          disableStream: true,
-        }).promise;
-        if (!cancelled) setDoc(pdfDoc);
-      } catch (err) {
-        console.error("[Sidebar] Failed to load PDF for thumbnails:", err);
-      }
-    })();
-
-    return () => { cancelled = true; };
-  }, [filePath]);
+  const { filePath, totalPages, currentPage, pdfDocument } = usePdfStore();
 
   const handleClick = useCallback(
     (n: number) => onPageClick(n),
     [onPageClick]
   );
 
-  // ── No file open ──────────────────────────────────────────────────────
-  if (!filePath || !doc) {
+  // ── No file open or document not yet loaded ───────────────────────────
+  if (!filePath || !pdfDocument) {
     return (
       <aside className="w-48 bg-surface-900 border-r border-white/5 flex flex-col items-center justify-center p-4">
         <div className="text-center">
@@ -181,8 +157,8 @@ const Sidebar: React.FC<SidebarProps> = ({ onPageClick }) => {
         {Array.from({ length: totalPages }, (_, i) => i + 1).map((n) => (
           <Thumbnail
             key={n}
-            doc={doc}
             pageNumber={n}
+            totalPages={totalPages}
             isActive={currentPage === n}
             onClick={handleClick}
           />
