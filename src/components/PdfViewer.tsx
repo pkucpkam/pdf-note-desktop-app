@@ -23,6 +23,8 @@ interface PdfViewerProps {
   filePath: string;
   /** Ref that exposes scrollToPage() to the parent (sidebar) */
   scrollToPageRef?: React.MutableRefObject<((n: number) => void) | null>;
+  /** Called once the document is fully loaded and pages are ready to scroll */
+  onReady?: () => void;
 }
 
 /**
@@ -36,7 +38,7 @@ interface PdfViewerProps {
  *  4. LRU bitmap cache — pages that scroll back in paint instantly.
  *  5. page.cleanup() called when PdfPage unmounts (via prop callback).
  */
-const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
+const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef, onReady }) => {
   const {
     scale,
     setScale,
@@ -99,6 +101,7 @@ const PdfViewer: React.FC<PdfViewerProps> = ({ filePath, scrollToPageRef }) => {
         setPageSizes(sizes);
         setPdfDocument(doc);
         setIsLoading(false);
+        onReady?.();
       } catch (err) {
         if (!cancelled) {
           console.error("[PdfViewer] Failed to load PDF:", err);

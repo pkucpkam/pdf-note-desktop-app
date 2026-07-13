@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { getOrCreateFileId } from "../lib/db";
+import { addOrUpdateRecentFile, updateLastPage } from "../lib/recentFiles";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 
-// ─── Types ────────────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
 export interface PageSize {
   width: number;
   height: number;
@@ -33,6 +34,13 @@ export interface PdfState {
    */
   pageSizes: PageSize[];
 
+  /**
+   * Recent-file ID (SHA-256 hash of the canonicalized path) for the current file.
+   * Set by `setFilePath` via `addOrUpdateRecentFile`. Used to debounce
+   * `update_last_page` calls on page navigation.
+   */
+  recentFileId: string | null;
+
   // ── Actions ──────────────────────────────────────────────────────────
   setFilePath: (path: string | null) => void;
   setTotalPages: (n: number) => void;
@@ -44,13 +52,31 @@ export interface PdfState {
   setPdfDocument: (doc: PDFDocumentProxy | null) => void;
   /** Store pre-calculated page sizes */
   setPageSizes: (sizes: PageSize[]) => void;
+  /** Set the recent-file ID after addOrUpdateRecentFile resolves */
+  setRecentFileId: (id: string | null) => void;
 }
 
 // Min / max zoom bounds
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 5.0;
 
-export const usePdfStore = create<PdfState>((set) => ({
+// ─── Debounce timer for update_last_page ─────────────────────────────────────
+let _pageUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePageUpdate(recentFileId: string, page: number) {
+  if (_pageUpdateTimer) clearTimeout(_pageUpdateTimer);
+  _pageUpdateTimer = setTimeout(async () => {
+    try {
+      await updateLastPage(recentFileId, page);
+    } catch (err) {
+      console.warn("[pdfStore] update_last_page failed:", err);
+    }
+  }, 1000); // 1-second debounce
+}
+
+// ─── Store ────────────────────────────────────────────────────────────────────
+
+export const usePdfStore = create<PdfState>((set, get) => ({
   filePath: null,
   fileId: null,
   totalPages: 0,
@@ -58,6 +84,7 @@ export const usePdfStore = create<PdfState>((set) => ({
   scale: 1.0, // will be overridden to fit-width on first render
   pdfDocument: null,
   pageSizes: [],
+  recentFileId: null,
 
   setFilePath: (path) => {
     // Clear old document when opening a new file
@@ -68,13 +95,29 @@ export const usePdfStore = create<PdfState>((set) => ({
       fileId: null,
       pdfDocument: null,
       pageSizes: [],
+      recentFileId: null,
     });
     if (path) {
-      getOrCreateFileId(path).then((id) => set({ fileId: id })).catch(console.error);
+      getOrCreateFileId(path)
+        .then((id) => set({ fileId: id }))
+        .catch(console.error);
+      // Register/update in recent_files immediately on open
+      addOrUpdateRecentFile(path)
+        .then((rf) => set({ recentFileId: rf.id }))
+        .catch((err) =>
+          console.warn("[pdfStore] addOrUpdateRecentFile failed:", err)
+        );
     }
   },
   setTotalPages: (n) => set({ totalPages: n }),
-  setCurrentPage: (n) => set({ currentPage: n }),
+  setCurrentPage: (n) => {
+    set({ currentPage: n });
+    // Debounced write to recent_files.last_page
+    const { recentFileId } = get();
+    if (recentFileId) {
+      schedulePageUpdate(recentFileId, n);
+    }
+  },
   setScale: (s) => set({ scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)) }),
   zoomBy: (factor) =>
     set((state) => ({
@@ -82,4 +125,5 @@ export const usePdfStore = create<PdfState>((set) => ({
     })),
   setPdfDocument: (doc) => set({ pdfDocument: doc }),
   setPageSizes: (sizes) => set({ pageSizes: sizes }),
+  setRecentFileId: (id) => set({ recentFileId: id }),
 }));
