@@ -34,15 +34,15 @@ function ToolBtn({ tool, hotkey }: ToolBtnProps) {
 function ColorSwatch() {
   const { color, setColor } = useToolStore();
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex items-center gap-3">
       {Object.entries(COLOR_PALETTE).map(([key, c]) => (
         <button
           key={key}
           onClick={() => setColor(c)}
           title={`Color ${key}`}
           className={`
-            w-4 h-4 rounded-full transition-all duration-100 cursor-pointer flex-shrink-0
-            ${color === c ? "ring-2 ring-offset-1 ring-offset-surface-900 ring-white scale-110" : "hover:scale-110 opacity-80 hover:opacity-100"}
+            w-5 h-5 rounded-full transition-all duration-100 cursor-pointer flex-shrink-0
+            ${color === c ? "ring-2 ring-offset-2 ring-offset-surface-900 ring-white scale-110" : "hover:scale-110 opacity-80 hover:opacity-100"}
           `}
           style={{ background: c === "#1e1e2e" ? "#e0e0f0" : c }}
         />
