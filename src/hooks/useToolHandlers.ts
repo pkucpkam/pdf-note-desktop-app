@@ -246,6 +246,8 @@ function installShapeHandlers(
   window.addEventListener("keyup", onKeyUp);
 
   const onDown = (opt: any) => {
+    // If clicking an existing object, don't start drawing
+    if (opt.target) return;
     drawing = true;
     preJson = serializeCanvas(canvas);
     start = opt.absolutePointer;

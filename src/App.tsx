@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState } from "react";
+import { useRef, useCallback, useState, useEffect } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { usePdfStore } from "./store/pdfStore";
 import { useToolStore } from "./store/toolStore";
@@ -26,12 +26,18 @@ function App() {
   const canvases = useAnnotationStore((s) => s.canvases);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [pdfViewReady, setPdfViewReady] = useState(false);
 
   // Ref to PdfViewer's scrollToPage function (set by PdfViewer on mount)
   const scrollToPageRef = useRef<((n: number) => void) | null>(null);
 
   // Target page to seek to after the PDF finishes loading
   const pendingSeekPageRef = useRef<number | null>(null);
+
+  // Reset view-ready whenever a new file is opened
+  useEffect(() => {
+    setPdfViewReady(false);
+  }, [filePath]);
 
   // Recent files hook
   const { recentFiles, loading: recentLoading, refresh: refreshRecent, remove: removeRecent, togglePin: togglePinRecent } = useRecentFiles();
@@ -68,6 +74,7 @@ function App() {
 
   // Called by PdfViewer once pages are ready (document loaded + sizes calculated)
   const handlePdfReady = useCallback(() => {
+    setPdfViewReady(true);
     const targetPage = pendingSeekPageRef.current;
     if (targetPage && targetPage > 1) {
       pendingSeekPageRef.current = null;
@@ -174,15 +181,53 @@ function App() {
           {/* Sidebar — shows thumbnails or placeholder */}
           <Sidebar onPageClick={handleSidebarPageClick} />
 
-          {/* PDF canvas area */}
-          {filePath ? (
-            <PdfViewer
-              filePath={filePath}
-              scrollToPageRef={scrollToPageRef}
-              onReady={handlePdfReady}
-            />
-          ) : (
-            /* Welcome screen */
+          {/* PDF canvas area — wrapper allows crossfade between placeholder and viewer */}
+          <div className="flex-1 relative overflow-hidden">
+
+            {/* ── PdfViewer: always mounted (invisibly) when filePath is set
+                 so it loads in the background. Fades in when ready. ─── */}
+            {filePath && (
+              <div
+                className="absolute inset-0 flex transition-opacity duration-300"
+                style={{ opacity: pdfViewReady ? 1 : 0, pointerEvents: pdfViewReady ? "auto" : "none" }}
+              >
+                <PdfViewer
+                  filePath={filePath}
+                  scrollToPageRef={scrollToPageRef}
+                  onReady={handlePdfReady}
+                />
+              </div>
+            )}
+
+            {/* ── Placeholder: welcome screen OR loading screen ─────── */}
+            <div
+              className="absolute inset-0 flex transition-opacity duration-300"
+              style={{ opacity: filePath && pdfViewReady ? 0 : 1, pointerEvents: filePath && pdfViewReady ? "none" : "auto" }}
+            >
+              {filePath ? (
+                /* Loading placeholder — same visual weight as welcome screen */
+                <section className="flex-1 flex flex-col items-center justify-center gap-6 relative overflow-hidden">
+                  <div
+                    className="absolute inset-0 opacity-[0.03]"
+                    style={{
+                      backgroundImage:
+                        "linear-gradient(#fff 1px, transparent 1px), linear-gradient(90deg, #fff 1px, transparent 1px)",
+                      backgroundSize: "40px 40px",
+                    }}
+                  />
+                  <div className="relative z-10 flex flex-col items-center gap-4 animate-slide-up">
+                    <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-accent-400 via-accent-500 to-accent-600 flex items-center justify-center shadow-2xl shadow-accent-400/20">
+                      <div className="w-6 h-6 rounded-full border-2 border-white/30 border-t-white animate-spin" />
+                    </div>
+                    <div className="text-center">
+                      <p className="text-white/60 text-sm font-semibold">Opening PDF…</p>
+                      <p className="text-white/30 text-xs mt-1 font-mono">
+                        {filePath.split(/[\\/]/).pop()}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              ) : (
             <section className="flex-1 flex flex-col items-center justify-center gap-8 relative overflow-hidden animate-fade-in">
               <div
                 className="absolute inset-0 opacity-[0.03]"
@@ -243,10 +288,12 @@ function App() {
                 <p>Ctrl+Scroll or +/− to zoom · Space to pan · Ctrl+Z to undo</p>
               </div>
             </section>
-          )}
+            )}
+            </div>
+            {/* /Placeholder */}
 
-          {/* Floating toolbar — visible when PDF is open */}
-          <FloatingToolbar visible={!!filePath} />
+          </div>
+          <FloatingToolbar visible={pdfViewReady} />
         </main>
 
         {/* ── Status bar ─────────────────────────────────────────────── */}
