@@ -311,7 +311,8 @@ function installTextHandlers(
   canvas: FabricCanvas,
   pageNum: number,
   colorRef: React.RefObject<string>,
-  swRef: React.RefObject<number>,
+  fontSizeRef: React.RefObject<number>,
+  textBgColorRef: React.RefObject<string>,
   pushHistoryRef: React.RefObject<(n: number, j: string) => void>
 ): () => void {
   const onDown = (opt: any) => {
@@ -324,8 +325,9 @@ function installTextHandlers(
     const textObj = new IText("", {
       left: x,
       top: y,
-      fontSize: 14 + swRef.current! * 1.5,
+      fontSize: fontSizeRef.current!,
       fill: colorRef.current!,
+      textBackgroundColor: textBgColorRef.current! || "",
       fontFamily: "Inter, sans-serif",
       selectable: true,
       evented: true,
@@ -374,6 +376,8 @@ export function useToolHandlers() {
     color,
     strokeWidth,
     shapeType,
+    textFontSize,
+    textBgColor,
     pushHistory,
   } = useToolStore();
 
@@ -382,11 +386,15 @@ export function useToolHandlers() {
   const swRef = useRef(strokeWidth);
   const shapeTypeRef = useRef(shapeType);
   const pushHistoryRef = useRef(pushHistory);
+  const fontSizeRef = useRef(textFontSize);
+  const textBgColorRef = useRef(textBgColor);
 
   useEffect(() => { colorRef.current = color; }, [color]);
   useEffect(() => { swRef.current = strokeWidth; }, [strokeWidth]);
   useEffect(() => { shapeTypeRef.current = shapeType; }, [shapeType]);
   useEffect(() => { pushHistoryRef.current = pushHistory; }, [pushHistory]);
+  useEffect(() => { fontSizeRef.current = textFontSize; }, [textFontSize]);
+  useEffect(() => { textBgColorRef.current = textBgColor; }, [textBgColor]);
 
   // Re-install handlers when tool or canvases change
   useEffect(() => {
@@ -416,7 +424,7 @@ export function useToolHandlers() {
           cleanup = installShapeHandlers(canvas, pageNum, colorRef, swRef, shapeTypeRef, pushHistoryRef);
           break;
         case "text":
-          cleanup = installTextHandlers(canvas, pageNum, colorRef, swRef, pushHistoryRef);
+          cleanup = installTextHandlers(canvas, pageNum, colorRef, fontSizeRef, textBgColorRef, pushHistoryRef);
           break;
         case "select":
           cleanup = installSelectHandlers();
