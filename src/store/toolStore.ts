@@ -75,6 +75,10 @@ interface ToolState {
   shapeType: ShapeType;
   isPanning: boolean; // true while Space is held
 
+  // ── Text tool specific ────────────────────────────────────────────
+  textFontSize: number;   // font size for text annotations
+  textBgColor: string;    // background color for text ("" = transparent)
+
   // Per-page undo/redo — each entry is a JSON.stringify(canvas.toJSON())
   undoStacks: Map<number, string[]>;
   redoStacks: Map<number, string[]>;
@@ -89,6 +93,8 @@ interface ToolState {
   setStrokeWidth: (w: number) => void;
   adjustStrokeWidth: (delta: number) => void;
   setShapeType: (s: ShapeType) => void;
+  setTextFontSize: (size: number) => void;
+  setTextBgColor: (color: string) => void;
 
   // ── History actions ───────────────────────────────────────────────
   /** Push a "before" snapshot to the undo stack (call before modifying canvas) */
@@ -111,6 +117,8 @@ export const useToolStore = create<ToolState>((set, get) => ({
   strokeWidth: 3,
   shapeType: "rect",
   isPanning: false,
+  textFontSize: 18,
+  textBgColor: "",
   undoStacks: new Map(),
   redoStacks: new Map(),
 
@@ -157,6 +165,10 @@ export const useToolStore = create<ToolState>((set, get) => ({
     })),
 
   setShapeType: (shapeType) => set({ shapeType }),
+
+  setTextFontSize: (size) => set({ textFontSize: Math.min(120, Math.max(8, size)) }),
+
+  setTextBgColor: (color) => set({ textBgColor: color }),
 
   pushHistory: (pageNum, json) =>
     set((s) => {
