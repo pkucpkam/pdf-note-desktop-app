@@ -1,103 +1,150 @@
 import { create } from "zustand";
 import type { Canvas as FabricCanvas } from "fabric";
-import { saveAnnotation } from "../lib/db";
+import { useHistoryStore } from "./historyStore";
+import { usePdfStore } from "./pdfStore";
+import { applyCanvasMode } from "../lib/canvasMode";
+import { useToolStore } from "./toolStore";
 
-// ─── Types ────────────────────────────────────────────────────────────
+/**
+ * Annotation state for the open document.
+ *
+ *  - `canvases`: live fabric canvases, only for pages mounted by the virtual list.
+ *  - `cache`:    fabric JSON for every page that has ever had annotations. This
+ *                is the source of truth for unmounted pages and is what gets
+ *                written into the PDF on save.
+ *
+ * `version` is bumped whenever page numbering changes (insert/delete page) or a
+ * new document is opened. A canvas remembers the version it was mounted under;
+ * when an *old-version* canvas unmounts it must NOT write its JSON back into
+ * the cache, because its page number no longer means the same page.
+ */
 interface AnnotationStore {
-  /**
-   * Registry of fabric.Canvas instances, keyed by 1-based page number.
-   * Only contains canvases for pages currently in the virtual viewport.
-   */
   canvases: Map<number, FabricCanvas>;
+  cache: Map<number, string>;
+  version: number;
 
-  /**
-   * In-memory JSON cache keyed by 1-based page number.
-   * When a page scrolls out of the virtual viewport and its AnnotationCanvas
-   * unmounts, we serialize the fabric canvas to JSON here before disposing.
-   * When the page scrolls back in, the new AnnotationCanvas reads from this
-   * cache to restore all strokes — no DB round-trip needed.
-   */
-  annotationJsonCache: Map<number, string>;
-
-  /** Register a fabric.Canvas for a given page */
   registerCanvas: (pageNumber: number, canvas: FabricCanvas) => void;
-
-  /** Unregister and dispose the fabric.Canvas for a given page */
-  unregisterCanvas: (pageNumber: number) => void;
-
-  /** Get the fabric.Canvas for a specific page (returns undefined if not mounted) */
+  unregisterCanvas: (pageNumber: number, canvas: FabricCanvas) => void;
   getCanvas: (pageNumber: number) => FabricCanvas | undefined;
+  getPageJson: (pageNumber: number) => string | undefined;
 
-  /** Get cached annotation JSON for a page (if any) */
-  getAnnotationJson: (pageNumber: number) => string | undefined;
+  /** Serialize every mounted canvas into the cache */
+  flushAll: () => void;
+  /** Replace all annotation state (new document opened) */
+  resetForDocument: (pages: Map<number, string>) => void;
+  /**
+   * Renumber pages after a structural change. `map(oldPage)` returns the new
+   * page number, or null if the page was deleted.
+   */
+  remapPages: (map: (oldPage: number) => number | null) => void;
 
-  /** Manually update the annotation JSON cache for a page */
-  setAnnotationJson: (pageNumber: number, json: string) => void;
-
-  /** Trigger a debounced save for a specific page */
-  triggerSave: (fileId: number, pageNumber: number, canvasJson: string) => void;
+  /** Record a user action on a page: pushes the "before" snapshot to undo history */
+  recordAction: (pageNumber: number, beforeJson: string) => void;
+  /** Replace a page's annotations (undo/redo), mounted or not */
+  restorePage: (pageNumber: number, json: string) => Promise<void>;
 }
 
-// Module-level timeout registry for debouncing per page
-const saveTimeouts = new Map<number, number>();
+const canvasVersion = new WeakMap<FabricCanvas, number>();
+
+export function serializeCanvas(canvas: FabricCanvas): string {
+  return JSON.stringify(canvas.toJSON());
+}
+
+const EMPTY_PAGE = JSON.stringify({ version: "6", objects: [] });
 
 export const useAnnotationStore = create<AnnotationStore>((set, get) => ({
   canvases: new Map(),
-  annotationJsonCache: new Map(),
+  cache: new Map(),
+  version: 0,
 
-  registerCanvas: (pageNumber, canvas) =>
-    set((state) => {
-      const next = new Map(state.canvases);
+  registerCanvas: (pageNumber, canvas) => {
+    canvasVersion.set(canvas, get().version);
+    set((s) => {
+      const next = new Map(s.canvases);
       next.set(pageNumber, canvas);
       return { canvases: next };
-    }),
+    });
+  },
 
-  unregisterCanvas: (pageNumber) =>
-    set((state) => {
-      const next = new Map(state.canvases);
-      const existing = next.get(pageNumber);
-
-      // Serialize annotations to in-memory cache before disposing the canvas.
-      // This ensures strokes survive the page being unmounted by the virtual list.
-      if (existing) {
-        try {
-          const json = JSON.stringify(existing.toJSON());
-          const cacheNext = new Map(state.annotationJsonCache);
-          cacheNext.set(pageNumber, json);
-          try { existing.dispose(); } catch { /* ignore */ }
-          next.delete(pageNumber);
-          return { canvases: next, annotationJsonCache: cacheNext };
-        } catch {
-          try { existing.dispose(); } catch { /* ignore */ }
-        }
+  unregisterCanvas: (pageNumber, canvas) => {
+    const s = get();
+    const sameVersion = canvasVersion.get(canvas) === s.version;
+    let cache = s.cache;
+    if (sameVersion) {
+      try {
+        cache = new Map(cache);
+        cache.set(pageNumber, serializeCanvas(canvas));
+      } catch (err) {
+        console.error(`[annotations] failed to serialize page ${pageNumber}`, err);
       }
-      next.delete(pageNumber);
-      return { canvases: next };
-    }),
+    }
+    const canvases = new Map(s.canvases);
+    // Only drop the registry entry if it still points at THIS canvas — a newer
+    // canvas for the same page number may already have registered.
+    if (canvases.get(pageNumber) === canvas) canvases.delete(pageNumber);
+    try { canvas.dispose(); } catch { /* ignore */ }
+    set({ canvases, cache });
+  },
 
   getCanvas: (pageNumber) => get().canvases.get(pageNumber),
 
-  getAnnotationJson: (pageNumber) => get().annotationJsonCache.get(pageNumber),
+  getPageJson: (pageNumber) => get().cache.get(pageNumber),
 
-  setAnnotationJson: (pageNumber, json) =>
-    set((state) => {
-      const next = new Map(state.annotationJsonCache);
-      next.set(pageNumber, json);
-      return { annotationJsonCache: next };
-    }),
-
-  triggerSave: (fileId, pageNumber, canvasJson) => {
-    if (saveTimeouts.has(pageNumber)) {
-      clearTimeout(saveTimeouts.get(pageNumber)!);
+  flushAll: () => {
+    const { canvases, cache, version } = get();
+    const next = new Map(cache);
+    for (const [page, canvas] of canvases) {
+      if (canvasVersion.get(canvas) !== version) continue;
+      next.set(page, serializeCanvas(canvas));
     }
+    set({ cache: next });
+  },
 
-    const timeoutId = window.setTimeout(() => {
-      saveAnnotation(fileId, pageNumber, canvasJson).catch((err) => {
-        console.error(`Failed to save annotation for page ${pageNumber}:`, err);
+  resetForDocument: (pages) => {
+    useHistoryStore.getState().clear();
+    set((s) => ({ cache: new Map(pages), version: s.version + 1 }));
+  },
+
+  remapPages: (map) => {
+    get().flushAll();
+    const next = new Map<number, string>();
+    for (const [page, json] of get().cache) {
+      const np = map(page);
+      if (np !== null) next.set(np, json);
+    }
+    // Undo snapshots refer to old page numbers — drop them.
+    useHistoryStore.getState().clear();
+    set((s) => ({ cache: next, version: s.version + 1 }));
+  },
+
+  recordAction: (pageNumber, beforeJson) => {
+    useHistoryStore.getState().push({ page: pageNumber, json: beforeJson });
+    usePdfStore.getState().setDirty(true);
+  },
+
+  restorePage: async (pageNumber, json) => {
+    const canvas = get().canvases.get(pageNumber);
+    if (canvas) {
+      const zoom = canvas.getZoom();
+      await canvas.loadFromJSON(JSON.parse(json || EMPTY_PAGE));
+      canvas.setZoom(zoom);
+      applyCanvasMode(canvas, useToolStore.getState().activeTool);
+      canvas.requestRenderAll();
+    } else {
+      set((s) => {
+        const cache = new Map(s.cache);
+        cache.set(pageNumber, json);
+        return { cache };
       });
-      saveTimeouts.delete(pageNumber);
-    }, 1000);
-
-    saveTimeouts.set(pageNumber, timeoutId);
+    }
+    usePdfStore.getState().setDirty(true);
   },
 }));
+
+/** Current JSON of a page, whether mounted or cached */
+export function currentPageJson(pageNumber: number): string {
+  const { canvases, cache } = useAnnotationStore.getState();
+  const canvas = canvases.get(pageNumber);
+  if (canvas) return serializeCanvas(canvas);
+  return cache.get(pageNumber) ?? EMPTY_PAGE;
+}

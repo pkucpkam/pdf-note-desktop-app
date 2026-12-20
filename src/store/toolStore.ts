@@ -1,33 +1,23 @@
 import { create } from "zustand";
 
 // ─── Tool & Shape types ───────────────────────────────────────────────
-export type Tool = "pen" | "highlight" | "eraser" | "shape" | "text" | "select";
+export type Tool = "pen" | "highlight" | "eraser" | "shape" | "text" | "select" | "hand";
 export type ShapeType = "rect" | "ellipse" | "line" | "arrow";
 
 // Keyboard shortcut → CSS color  (keys 1-9)
 export const COLOR_PALETTE: Record<string, string> = {
   "1": "#1e1e2e", // near-black
-  "2": "#f38ba8", // red
-  "3": "#89b4fa", // blue
+  "2": "#e64553", // red
+  "3": "#1e66f5", // blue
   "4": "#f9e2af", // yellow
-  "5": "#a6e3a1", // green
-  "6": "#cba6f7", // purple
-  "7": "#fab387", // orange
-  "8": "#89dceb", // cyan
-  "9": "#f5c2e7", // pink
+  "5": "#40a02b", // green
+  "6": "#8839ef", // purple
+  "7": "#fe640b", // orange
+  "8": "#04a5e5", // cyan
+  "9": "#ea76cb", // pink
 };
 
-export const COLOR_NAMES: Record<string, string> = {
-  "#1e1e2e": "Black",
-  "#f38ba8": "Red",
-  "#89b4fa": "Blue",
-  "#f9e2af": "Yellow",
-  "#a6e3a1": "Green",
-  "#cba6f7": "Purple",
-  "#fab387": "Orange",
-  "#89dceb": "Cyan",
-  "#f5c2e7": "Pink",
-};
+export const HIGHLIGHT_PALETTE = ["#ffe066", "#a6e3a1", "#ffb3d1", "#9fd3ff", "#ffc078", "#d0bfff"];
 
 export const TOOL_KEYS: Record<string, Tool> = {
   q: "pen",
@@ -36,189 +26,171 @@ export const TOOL_KEYS: Record<string, Tool> = {
   r: "shape",
   t: "text",
   v: "select",
+  h: "hand",
 };
 
 export const TOOL_LABELS: Record<Tool, string> = {
-  pen: "Pen",
-  highlight: "Highlight",
-  eraser: "Eraser",
-  shape: "Shape",
-  text: "Text",
-  select: "Select",
+  pen: "Bút",
+  highlight: "Dạ quang",
+  eraser: "Tẩy",
+  shape: "Hình",
+  text: "Chữ",
+  select: "Chọn",
+  hand: "Kéo trang",
 };
 
 export const TOOL_ICONS: Record<Tool, string> = {
   pen: "✏️",
-  highlight: "🖊️",
-  eraser: "⬜",
+  highlight: "🖍️",
+  eraser: "🧽",
   shape: "📐",
   text: "T",
   select: "↖",
+  hand: "✋",
 };
+
+/** Tools that create ink — these never pick existing objects as targets. */
+export const DRAWING_TOOLS: Tool[] = ["pen", "highlight", "eraser", "shape"];
 
 const SHAPE_CYCLE: ShapeType[] = ["rect", "ellipse", "line", "arrow"];
 export const SHAPE_LABELS: Record<ShapeType, string> = {
-  rect: "Rect",
-  ellipse: "Ellipse",
-  line: "Line",
-  arrow: "Arrow",
+  rect: "Chữ nhật",
+  ellipse: "Elip",
+  line: "Đường thẳng",
+  arrow: "Mũi tên",
 };
 
-const MAX_HISTORY = 50;
+export interface TextStyle {
+  fontFamily: string;
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  color: string;
+  bgColor: string; // "" = transparent
+}
 
 // ─── Store interface ──────────────────────────────────────────────────
 interface ToolState {
   activeTool: Tool;
-  previousTool: Tool; // restored when Space is released
   color: string;
+  highlightColor: string;
   strokeWidth: number;
+  highlightWidth: number;
+  eraserSize: number;
   shapeType: ShapeType;
-  isPanning: boolean; // true while Space is held
+  /** true while Space is held — temporary hand tool */
+  isPanning: boolean;
+  /**
+   * When false (default), touch/finger input never draws: it scrolls and
+   * pinch-zooms instead, so only the stylus (or mouse) writes. This is the
+   * "palm rejection" mode of note-taking apps.
+   */
+  fingerDrawing: boolean;
 
-  // ── Text tool specific ────────────────────────────────────────────
-  textFontSize: number;   // font size for text annotations
-  textBgColor: string;    // background color for text ("" = transparent)
+  text: TextStyle;
 
-  // Per-page undo/redo — each entry is a JSON.stringify(canvas.toJSON())
-  undoStacks: Map<number, string[]>;
-  redoStacks: Map<number, string[]>;
-
-  // ── Tool actions ──────────────────────────────────────────────────
   setTool: (tool: Tool) => void;
-  cycleTool: (key: string) => void; // handles R→cycle shapes
+  cycleTool: (key: string) => void;
   startPanning: () => void;
   stopPanning: () => void;
   setColor: (color: string) => void;
+  setHighlightColor: (color: string) => void;
   setColorByKey: (key: string) => void;
+  adjustSize: (delta: number) => void;
   setStrokeWidth: (w: number) => void;
-  adjustStrokeWidth: (delta: number) => void;
+  setHighlightWidth: (w: number) => void;
+  setEraserSize: (w: number) => void;
   setShapeType: (s: ShapeType) => void;
-  setTextFontSize: (size: number) => void;
-  setTextBgColor: (color: string) => void;
-
-  // ── History actions ───────────────────────────────────────────────
-  /** Push a "before" snapshot to the undo stack (call before modifying canvas) */
-  pushHistory: (pageNum: number, json: string) => void;
-  /** Pop the most-recent undo state; returns it or null if empty */
-  popUndo: (pageNum: number) => string | null;
-  /** Pop the most-recent redo state */
-  popRedo: (pageNum: number) => string | null;
-  /** Push a state to the redo stack (call during undo) */
-  pushRedo: (pageNum: number, json: string) => void;
-  /** Clear redo stack (call whenever a new action is taken) */
-  clearRedo: (pageNum: number) => void;
+  setFingerDrawing: (v: boolean) => void;
+  /** Update the text style defaults (does NOT touch the canvas) */
+  setTextStyle: (patch: Partial<TextStyle>) => void;
 }
 
-// ─── Store implementation ─────────────────────────────────────────────
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+const savedFinger = typeof localStorage !== "undefined" && localStorage.getItem("fingerDrawing") === "1";
+const savedText = (() => {
+  try {
+    const raw = localStorage.getItem("textStyle");
+    return raw ? (JSON.parse(raw) as Partial<TextStyle>) : {};
+  } catch {
+    return {};
+  }
+})();
+
 export const useToolStore = create<ToolState>((set, get) => ({
-  activeTool: "select",
-  previousTool: "select",
-  color: COLOR_PALETTE["3"], // blue default
-  strokeWidth: 3,
+  activeTool: "pen",
+  color: COLOR_PALETTE["1"],
+  highlightColor: HIGHLIGHT_PALETTE[0],
+  strokeWidth: 2,
+  highlightWidth: 14,
+  eraserSize: 10,
   shapeType: "rect",
   isPanning: false,
-  textFontSize: 18,
-  textBgColor: "",
-  undoStacks: new Map(),
-  redoStacks: new Map(),
+  fingerDrawing: savedFinger,
+  text: {
+    fontFamily: "Arial",
+    fontSize: 18,
+    bold: false,
+    italic: false,
+    underline: false,
+    color: COLOR_PALETTE["1"],
+    bgColor: "",
+    ...savedText,
+  },
 
-  setTool: (tool) =>
-    set((s) => ({ activeTool: tool, previousTool: s.activeTool })),
+  setTool: (tool) => set({ activeTool: tool }),
 
   cycleTool: (key) => {
     const { activeTool, shapeType } = get();
     if (key === "r" && activeTool === "shape") {
-      // Already on shape — cycle to next sub-type
       const idx = SHAPE_CYCLE.indexOf(shapeType);
       set({ shapeType: SHAPE_CYCLE[(idx + 1) % SHAPE_CYCLE.length] });
     } else if (TOOL_KEYS[key]) {
-      set((s) => ({ activeTool: TOOL_KEYS[key], previousTool: s.activeTool }));
+      set({ activeTool: TOOL_KEYS[key] });
     }
   },
 
-  startPanning: () =>
-    set((s) => ({
-      isPanning: true,
-      previousTool: s.activeTool,
-      activeTool: "select",
-    })),
-
-  stopPanning: () =>
-    set((s) => ({
-      isPanning: false,
-      activeTool: s.previousTool,
-    })),
+  startPanning: () => set({ isPanning: true }),
+  stopPanning: () => set({ isPanning: false }),
 
   setColor: (color) => set({ color }),
+  setHighlightColor: (highlightColor) => set({ highlightColor }),
 
   setColorByKey: (key) => {
     const c = COLOR_PALETTE[key];
-    if (c) set({ color: c });
+    if (!c) return;
+    const tool = get().activeTool;
+    if (tool === "text") get().setTextStyle({ color: c });
+    else if (tool === "highlight") {
+      const h = HIGHLIGHT_PALETTE[Number(key) - 1];
+      if (h) set({ highlightColor: h });
+    } else set({ color: c });
   },
 
-  setStrokeWidth: (w) =>
-    set({ strokeWidth: Math.min(50, Math.max(1, w)) }),
+  adjustSize: (delta) => {
+    const { activeTool } = get();
+    if (activeTool === "eraser") get().setEraserSize(get().eraserSize + delta * 2);
+    else if (activeTool === "highlight") get().setHighlightWidth(get().highlightWidth + delta * 2);
+    else if (activeTool === "text") get().setTextStyle({ fontSize: get().text.fontSize + delta * 2 });
+    else get().setStrokeWidth(get().strokeWidth + delta);
+  },
 
-  adjustStrokeWidth: (delta) =>
-    set((s) => ({
-      strokeWidth: Math.min(50, Math.max(1, s.strokeWidth + delta)),
-    })),
-
+  setStrokeWidth: (w) => set({ strokeWidth: clamp(w, 1, 30) }),
+  setHighlightWidth: (w) => set({ highlightWidth: clamp(w, 4, 60) }),
+  setEraserSize: (w) => set({ eraserSize: clamp(w, 2, 80) }),
   setShapeType: (shapeType) => set({ shapeType }),
 
-  setTextFontSize: (size) => set({ textFontSize: Math.min(120, Math.max(8, size)) }),
-
-  setTextBgColor: (color) => set({ textBgColor: color }),
-
-  pushHistory: (pageNum, json) =>
-    set((s) => {
-      const undoStacks = new Map(s.undoStacks);
-      const prev = undoStacks.get(pageNum) ?? [];
-      undoStacks.set(pageNum, [...prev, json].slice(-MAX_HISTORY));
-      // New action clears redo
-      const redoStacks = new Map(s.redoStacks);
-      redoStacks.set(pageNum, []);
-      return { undoStacks, redoStacks };
-    }),
-
-  popUndo: (pageNum) => {
-    const stack = get().undoStacks.get(pageNum) ?? [];
-    if (!stack.length) return null;
-    const newStack = stack.slice(0, -1);
-    const state = stack[stack.length - 1];
-    set((s) => {
-      const us = new Map(s.undoStacks);
-      us.set(pageNum, newStack);
-      return { undoStacks: us };
-    });
-    return state;
+  setFingerDrawing: (v) => {
+    localStorage.setItem("fingerDrawing", v ? "1" : "0");
+    set({ fingerDrawing: v });
   },
 
-  popRedo: (pageNum) => {
-    const stack = get().redoStacks.get(pageNum) ?? [];
-    if (!stack.length) return null;
-    const newStack = stack.slice(0, -1);
-    const state = stack[stack.length - 1];
-    set((s) => {
-      const rs = new Map(s.redoStacks);
-      rs.set(pageNum, newStack);
-      return { redoStacks: rs };
-    });
-    return state;
+  setTextStyle: (patch) => {
+    const next = { ...get().text, ...patch };
+    next.fontSize = clamp(next.fontSize, 6, 200);
+    localStorage.setItem("textStyle", JSON.stringify(next));
+    set({ text: next });
   },
-
-  pushRedo: (pageNum, json) =>
-    set((s) => {
-      const redoStacks = new Map(s.redoStacks);
-      const prev = redoStacks.get(pageNum) ?? [];
-      redoStacks.set(pageNum, [...prev, json].slice(-MAX_HISTORY));
-      return { redoStacks };
-    }),
-
-  clearRedo: (pageNum) =>
-    set((s) => {
-      const redoStacks = new Map(s.redoStacks);
-      redoStacks.set(pageNum, []);
-      return { redoStacks };
-    }),
 }));

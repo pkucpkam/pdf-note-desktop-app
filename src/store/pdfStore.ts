@@ -1,6 +1,10 @@
 import { create } from "zustand";
-import { getOrCreateFileId } from "../lib/db";
+import { readFile, writeFile } from "@tauri-apps/plugin-fs";
 import { addOrUpdateRecentFile, updateLastPage } from "../lib/recentFiles";
+import { pdfjsLib } from "../lib/pdfWorker";
+import { lruPageCache } from "../lib/lruPageCache";
+import { prepareForEditing, buildAnnotatedPdf } from "../lib/pdfDocumentIO";
+import { useAnnotationStore } from "./annotationStore";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -9,121 +13,202 @@ export interface PageSize {
   height: number;
 }
 
+export type DocStatus = "idle" | "loading" | "ready" | "error";
+
 export interface PdfState {
-  /** Absolute path of the currently open PDF file */
   filePath: string | null;
-  /** Database ID of the file for annotations */
-  fileId: number | null;
-  /** Total number of pages in the PDF */
+  status: DocStatus;
+  error: string | null;
   totalPages: number;
-  /** 1-based index of the page currently visible in the viewport */
   currentPage: number;
-  /** Zoom scale factor (1.0 = 100%, fit-to-width is calculated dynamically) */
   scale: number;
-
-  /**
-   * Shared PDFDocumentProxy — loaded once, used by both PdfViewer and Sidebar.
-   * Avoids reading the file twice over Tauri IPC.
-   */
+  /** PDF bytes WITHOUT our baked annotation layer (what pdf.js renders) */
+  baseBytes: Uint8Array | null;
   pdfDocument: PDFDocumentProxy | null;
-
-  /**
-   * Pre-calculated natural (scale=1.0) page dimensions for all pages.
-   * Available immediately after document load, before any rendering.
-   * Used to set correct placeholder heights in the virtual list (no layout shift).
-   */
   pageSizes: PageSize[];
-
-  /**
-   * Recent-file ID (SHA-256 hash of the canonicalized path) for the current file.
-   * Set by `setFilePath` via `addOrUpdateRecentFile`. Used to debounce
-   * `update_last_page` calls on page navigation.
-   */
+  /** Bumped on every structural change (page insert/delete) → pages remount */
+  docVersion: number;
+  /** Unsaved changes */
+  isDirty: boolean;
+  isSaving: boolean;
   recentFileId: string | null;
 
-  // ── Actions ──────────────────────────────────────────────────────────
-  setFilePath: (path: string | null) => void;
-  setTotalPages: (n: number) => void;
+  openFile: (path: string) => Promise<void>;
+  closeFile: () => void;
+  /** Swap in new base bytes after a structural edit (pages added/removed) */
+  replaceBase: (bytes: Uint8Array, remap: (oldPage: number) => number | null) => Promise<void>;
+  /** Write annotations into the PDF. Pass a path for "Save as". */
+  save: (targetPath?: string) => Promise<void>;
   setCurrentPage: (n: number) => void;
   setScale: (s: number) => void;
-  /** Multiply current scale by a factor (used for zoom in/out) */
   zoomBy: (factor: number) => void;
-  /** Store the loaded PDFDocumentProxy so both viewer and sidebar can share it */
-  setPdfDocument: (doc: PDFDocumentProxy | null) => void;
-  /** Store pre-calculated page sizes */
-  setPageSizes: (sizes: PageSize[]) => void;
-  /** Set the recent-file ID after addOrUpdateRecentFile resolves */
-  setRecentFileId: (id: string | null) => void;
+  setDirty: (v: boolean) => void;
 }
 
-// Min / max zoom bounds
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 5.0;
+const clampScale = (s: number) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
 
-// ─── Debounce timer for update_last_page ─────────────────────────────────────
 let _pageUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-
 function schedulePageUpdate(recentFileId: string, page: number) {
   if (_pageUpdateTimer) clearTimeout(_pageUpdateTimer);
-  _pageUpdateTimer = setTimeout(async () => {
-    try {
-      await updateLastPage(recentFileId, page);
-    } catch (err) {
-      console.warn("[pdfStore] update_last_page failed:", err);
-    }
-  }, 1000); // 1-second debounce
+  _pageUpdateTimer = setTimeout(() => {
+    updateLastPage(recentFileId, page).catch((err) =>
+      console.warn("[pdfStore] update_last_page failed:", err)
+    );
+  }, 1000);
 }
 
-// ─── Store ────────────────────────────────────────────────────────────────────
+/** Load bytes into pdf.js and measure every page (scale 1) */
+async function loadPdfjs(bytes: Uint8Array) {
+  // pdf.js transfers (detaches) the buffer it is given — always pass a copy.
+  const doc = await pdfjsLib.getDocument({
+    data: bytes.slice(),
+    disableRange: true,
+    disableStream: true,
+  }).promise;
+  const sizes = await Promise.all(
+    Array.from({ length: doc.numPages }, async (_, i) => {
+      const vp = (await doc.getPage(i + 1)).getViewport({ scale: 1 });
+      return { width: vp.width, height: vp.height };
+    })
+  );
+  return { doc, sizes };
+}
+
+/** pdf.js 6 has destroy(); the bundled @types (v2) don't know about it */
+function destroyDoc(doc: PDFDocumentProxy | null | undefined) {
+  if (!doc) return;
+  (doc as unknown as { destroy: () => Promise<void> }).destroy().catch(() => {});
+}
+
+let openToken = 0;
 
 export const usePdfStore = create<PdfState>((set, get) => ({
   filePath: null,
-  fileId: null,
+  status: "idle",
+  error: null,
   totalPages: 0,
   currentPage: 1,
-  scale: 1.0, // will be overridden to fit-width on first render
+  scale: 1.0,
+  baseBytes: null,
   pdfDocument: null,
   pageSizes: [],
+  docVersion: 0,
+  isDirty: false,
+  isSaving: false,
   recentFileId: null,
 
-  setFilePath: (path) => {
-    // Clear old document when opening a new file
+  openFile: async (path) => {
+    const token = ++openToken;
+    destroyDoc(get().pdfDocument);
+    lruPageCache.clear();
     set({
       filePath: path,
+      status: "loading",
+      error: null,
       currentPage: 1,
       totalPages: 0,
-      fileId: null,
       pdfDocument: null,
       pageSizes: [],
+      baseBytes: null,
+      isDirty: false,
       recentFileId: null,
     });
-    if (path) {
-      getOrCreateFileId(path)
-        .then((id) => set({ fileId: id }))
-        .catch(console.error);
-      // Register/update in recent_files immediately on open
-      addOrUpdateRecentFile(path)
-        .then((rf) => set({ recentFileId: rf.id }))
-        .catch((err) =>
-          console.warn("[pdfStore] addOrUpdateRecentFile failed:", err)
-        );
+    useAnnotationStore.getState().resetForDocument(new Map());
+
+    addOrUpdateRecentFile(path)
+      .then((rf) => token === openToken && set({ recentFileId: rf.id }))
+      .catch((err) => console.warn("[pdfStore] addOrUpdateRecentFile failed:", err));
+
+    try {
+      const raw = await readFile(path);
+      const { base, pages } = await prepareForEditing(raw);
+      const { doc, sizes } = await loadPdfjs(base);
+      if (token !== openToken) { destroyDoc(doc); return; }
+      useAnnotationStore.getState().resetForDocument(pages);
+      set((s) => ({
+        baseBytes: base,
+        pdfDocument: doc,
+        pageSizes: sizes,
+        totalPages: doc.numPages,
+        status: "ready",
+        docVersion: s.docVersion + 1,
+      }));
+    } catch (err) {
+      if (token !== openToken) return;
+      console.error("[pdfStore] failed to open", err);
+      set({ status: "error", error: String(err) });
     }
   },
-  setTotalPages: (n) => set({ totalPages: n }),
+
+  closeFile: () => {
+    openToken++;
+    destroyDoc(get().pdfDocument);
+    lruPageCache.clear();
+    useAnnotationStore.getState().resetForDocument(new Map());
+    set({
+      filePath: null,
+      status: "idle",
+      error: null,
+      pdfDocument: null,
+      baseBytes: null,
+      pageSizes: [],
+      totalPages: 0,
+      isDirty: false,
+    });
+  },
+
+  replaceBase: async (bytes, remap) => {
+    const old = get().pdfDocument;
+    const { doc, sizes } = await loadPdfjs(bytes);
+    lruPageCache.clear();
+    // Renumber annotations in the same tick as the document swap
+    useAnnotationStore.getState().remapPages(remap);
+    set((s) => ({
+      baseBytes: bytes,
+      pdfDocument: doc,
+      pageSizes: sizes,
+      totalPages: doc.numPages,
+      currentPage: Math.min(s.currentPage, doc.numPages),
+      docVersion: s.docVersion + 1,
+      isDirty: true,
+    }));
+    // Let the old pages unmount before freeing the old document
+    setTimeout(() => destroyDoc(old), 1000);
+  },
+
+  save: async (targetPath) => {
+    const { filePath, baseBytes, pdfDocument, isSaving } = get();
+    const path = targetPath ?? filePath;
+    if (!path || !baseBytes || !pdfDocument || isSaving) return;
+    set({ isSaving: true });
+    try {
+      const ann = useAnnotationStore.getState();
+      ann.flushAll();
+      const bytes = await buildAnnotatedPdf(baseBytes, useAnnotationStore.getState().cache, pdfDocument);
+      await writeFile(path, bytes);
+      set({ isDirty: false });
+      if (targetPath && targetPath !== filePath) {
+        set({ filePath: targetPath });
+        addOrUpdateRecentFile(targetPath)
+          .then((rf) => set({ recentFileId: rf.id }))
+          .catch(() => {});
+      }
+    } finally {
+      set({ isSaving: false });
+    }
+  },
+
   setCurrentPage: (n) => {
+    if (n === get().currentPage) return;
     set({ currentPage: n });
-    // Debounced write to recent_files.last_page
     const { recentFileId } = get();
-    if (recentFileId) {
-      schedulePageUpdate(recentFileId, n);
-    }
+    if (recentFileId) schedulePageUpdate(recentFileId, n);
   },
-  setScale: (s) => set({ scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, s)) }),
-  zoomBy: (factor) =>
-    set((state) => ({
-      scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, state.scale * factor)),
-    })),
-  setPdfDocument: (doc) => set({ pdfDocument: doc }),
-  setPageSizes: (sizes) => set({ pageSizes: sizes }),
-  setRecentFileId: (id) => set({ recentFileId: id }),
+  setScale: (s) => set({ scale: clampScale(s) }),
+  zoomBy: (factor) => set((st) => ({ scale: clampScale(st.scale * factor) })),
+  setDirty: (v) => {
+    if (get().isDirty !== v) set({ isDirty: v });
+  },
 }));

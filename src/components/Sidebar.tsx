@@ -9,6 +9,8 @@ interface ThumbnailProps {
   totalPages: number;
   isActive: boolean;
   onClick: (n: number) => void;
+  onInsertAfter: (n: number) => void;
+  onDelete: (n: number) => void;
 }
 
 /**
@@ -18,8 +20,11 @@ interface ThumbnailProps {
  */
 const Thumbnail: React.FC<ThumbnailProps> = ({
   pageNumber,
+  totalPages,
   isActive,
   onClick,
+  onInsertAfter,
+  onDelete,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [rendered, setRendered] = useState(false);
@@ -62,7 +67,9 @@ const Thumbnail: React.FC<ThumbnailProps> = ({
   }, [pdfDocument, pageNumber]);
 
   return (
-    <button
+    <div
+      role="button"
+      tabIndex={0}
       onClick={() => onClick(pageNumber)}
       className={`
         group relative w-full flex flex-col items-center gap-1.5 p-2 rounded-lg
@@ -103,17 +110,32 @@ const Thumbnail: React.FC<ThumbnailProps> = ({
         {pageNumber}
       </span>
 
-      {/* Active indicator dot */}
-      {isActive && (
-        <span className="absolute right-2 top-2 w-1.5 h-1.5 rounded-full bg-accent-400" />
-      )}
-    </button>
+      {/* Hover actions: insert after / delete */}
+      <div className="absolute right-3 top-3 flex flex-col gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+        <button
+          type="button"
+          title="Chèn trang sau trang này"
+          onClick={(e) => { e.stopPropagation(); onInsertAfter(pageNumber); }}
+          className="w-6 h-6 rounded-md bg-surface-950/90 text-accent-400 hover:bg-accent-400 hover:text-surface-950 text-sm leading-none flex items-center justify-center shadow cursor-pointer"
+        >+</button>
+        {totalPages > 1 && (
+          <button
+            type="button"
+            title="Xoá trang này"
+            onClick={(e) => { e.stopPropagation(); onDelete(pageNumber); }}
+            className="w-6 h-6 rounded-md bg-surface-950/90 text-danger hover:bg-danger hover:text-surface-950 text-xs leading-none flex items-center justify-center shadow cursor-pointer"
+          >✕</button>
+        )}
+      </div>
+    </div>
   );
 };
 
 interface SidebarProps {
   /** Called when user clicks a thumbnail; parent should scroll PDF to that page */
   onPageClick: (n: number) => void;
+  onInsertAfter: (n: number) => void;
+  onDeletePage: (n: number) => void;
 }
 
 /**
@@ -121,8 +143,8 @@ interface SidebarProps {
  * Uses the shared PDFDocumentProxy from pdfStore instead of loading the PDF
  * a second time — saves one readFile() IPC call and one pdfjs document parse.
  */
-const Sidebar: React.FC<SidebarProps> = ({ onPageClick }) => {
-  const { filePath, totalPages, currentPage, pdfDocument } = usePdfStore();
+const Sidebar: React.FC<SidebarProps> = ({ onPageClick, onInsertAfter, onDeletePage }) => {
+  const { filePath, totalPages, currentPage, pdfDocument, docVersion } = usePdfStore();
 
   const handleClick = useCallback(
     (n: number) => onPageClick(n),
@@ -156,13 +178,22 @@ const Sidebar: React.FC<SidebarProps> = ({ onPageClick }) => {
       <div className="flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin p-2 flex flex-col gap-1">
         {Array.from({ length: totalPages }, (_, i) => i + 1).map((n) => (
           <Thumbnail
-            key={n}
+            key={`${docVersion}:${n}`}
             pageNumber={n}
             totalPages={totalPages}
             isActive={currentPage === n}
             onClick={handleClick}
+            onInsertAfter={onInsertAfter}
+            onDelete={onDeletePage}
           />
         ))}
+        <button
+          type="button"
+          onClick={() => onInsertAfter(totalPages)}
+          className="mt-1 mb-2 mx-2 py-2 rounded-lg border border-dashed border-white/15 text-white/40 hover:text-accent-400 hover:border-accent-400/60 text-xs cursor-pointer transition-colors"
+        >
+          + Thêm trang
+        </button>
       </div>
     </aside>
   );

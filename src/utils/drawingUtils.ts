@@ -26,55 +26,65 @@ export function svgPathFromStroke(stroke: number[][]): string {
   return parts.join(" ");
 }
 
-// ─── Build a pen path (perfect-freehand, variable-width filled) ───────
+// ─── Pen outline (perfect-freehand, variable width) ──────────────────
+/**
+ * Points are [x, y, pressure]. With a stylus we use the real pressure; with a
+ * mouse/finger (`simulate = true`) perfect-freehand derives it from velocity.
+ */
+export function penOutline(
+  points: number[][],
+  size: number,
+  simulate: boolean,
+  last: boolean
+): string {
+  const outline = getStroke(points, {
+    size: size * 2.2,
+    thinning: simulate ? 0.45 : 0.6,
+    smoothing: 0.55,
+    streamline: simulate ? 0.5 : 0.35,
+    simulatePressure: simulate,
+    last,
+  });
+  return svgPathFromStroke(outline);
+}
+
 export function buildPenPath(
-  points: [number, number][],
+  points: number[][],
   size: number,
   color: string,
-  selectable: boolean
+  simulate: boolean
 ): Path {
-  const outline = getStroke(points, {
-    size: size * 2.5,
-    thinning: 0.45,
-    smoothing: 0.6,
-    streamline: 0.5,
-    simulatePressure: true,
-    last: true,
-  });
-  const d = svgPathFromStroke(outline) || "M 0 0";
+  const d = penOutline(points, size, simulate, true) || "M 0 0";
   return new Path(d, {
     fill: color,
-    stroke: "transparent",
+    stroke: "",
     strokeWidth: 0,
-    selectable,
-    evented: selectable,
-    hasControls: selectable,
+    objectCaching: true,
   });
 }
 
-// ─── Build a highlight path (thick stroked, 40% opacity) ─────────────
-export function buildHighlightPath(
-  points: [number, number][],
-  width: number,
-  color: string,
-  selectable: boolean
-): Path {
-  if (!points.length) return new Path("M 0 0");
-  const d = points
-    .map(([x, y], i) =>
-      `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`
-    )
+// ─── Highlight path (thick round stroke, translucent) ────────────────
+export const HIGHLIGHT_OPACITY = 0.38;
+
+export function highlightPathData(points: number[][]): string {
+  if (!points.length) return "M 0 0";
+  if (points.length === 1) {
+    const [x, y] = points[0];
+    return `M ${x.toFixed(1)} ${y.toFixed(1)} L ${(x + 0.1).toFixed(1)} ${y.toFixed(1)}`;
+  }
+  return points
+    .map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`)
     .join(" ");
-  return new Path(d, {
-    fill: "transparent",
+}
+
+export function buildHighlightPath(points: number[][], width: number, color: string): Path {
+  return new Path(highlightPathData(points), {
+    fill: "",
     stroke: color,
-    strokeWidth: Math.max(16, width * 5),
+    strokeWidth: width,
     strokeLineCap: "round" as CanvasLineCap,
     strokeLineJoin: "round" as CanvasLineJoin,
-    opacity: 0.4,
-    selectable,
-    evented: selectable,
-    hasControls: selectable,
+    opacity: HIGHLIGHT_OPACITY,
   });
 }
 
