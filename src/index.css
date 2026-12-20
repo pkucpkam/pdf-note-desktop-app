@@ -51,3 +51,13 @@
     background: rgba(0, 0, 0, 0.3);
   }
 }
+
+/* ─── Hand / pan mode: force the cursor over fabric's own cursors ───── */
+.pan-mode,
+.pan-mode * {
+  cursor: grab !important;
+}
+.pan-dragging,
+.pan-dragging * {
+  cursor: grabbing !important;
+}

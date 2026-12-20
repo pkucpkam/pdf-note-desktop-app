@@ -1,183 +1,136 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useRef } from "react";
+import { IText } from "fabric";
 import { useToolStore } from "../store/toolStore";
-import { useAnnotationStore } from "../store/annotationStore";
-import { usePdfStore } from "../store/pdfStore";
+import { useAnnotationStore, currentPageJson, serializeCanvas } from "../store/annotationStore";
+import { useHistoryStore } from "../store/historyStore";
+
+export async function undo(): Promise<void> {
+  const h = useHistoryStore.getState();
+  const entry = h.popUndo();
+  if (!entry) return;
+  h.pushRedo({ page: entry.page, json: currentPageJson(entry.page) });
+  await useAnnotationStore.getState().restorePage(entry.page, entry.json);
+}
+
+export async function redo(): Promise<void> {
+  const h = useHistoryStore.getState();
+  const entry = h.popRedo();
+  if (!entry) return;
+  h.pushUndoKeepRedo({ page: entry.page, json: currentPageJson(entry.page) });
+  await useAnnotationStore.getState().restorePage(entry.page, entry.json);
+}
+
+/** Delete the selected objects on whichever page has a selection */
+export function deleteSelection(): boolean {
+  const { canvases, recordAction } = useAnnotationStore.getState();
+  for (const [page, canvas] of canvases) {
+    const active = canvas.getActiveObjects();
+    if (!active.length) continue;
+    const a = canvas.getActiveObject();
+    if (a instanceof IText && a.isEditing) return false;
+    const before = serializeCanvas(canvas);
+    canvas.discardActiveObject();
+    canvas.remove(...active);
+    canvas.requestRenderAll();
+    recordAction(page, before);
+    return true;
+  }
+  return false;
+}
+
+function isTypingTarget(): boolean {
+  const el = document.activeElement as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName.toLowerCase();
+  // fabric's hidden textarea while editing text counts as typing too
+  return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
+}
+
+export interface ShortcutActions {
+  onOpenFile?: () => void;
+  onSaveFile?: () => void;
+  onSaveAs?: () => void;
+  onNewNotebook?: () => void;
+}
 
 /**
- * Global keyboard shortcut handler for the annotation tool system.
- * Registers a single `keydown`/`keyup` listener on `window`.
+ * Global keyboard shortcuts.
  *
- * Shortcuts:
- *   Q/W/E/R/T/V   — switch tool (R again → cycle shape sub-type)
- *   1-9            — set color from palette
- *   [              — decrease stroke width by 1
- *   ]              — increase stroke width by 1
- *   Space (hold)   — temporary pan mode
- *   Delete/Backspace — delete selected object(s) (Select tool)
- *   Ctrl+Z         — undo
- *   Ctrl+Shift+Z   — redo
- *   Ctrl+O         — open file (handled in App.tsx — not duplicated here)
- *   Ctrl+S         — save file
+ *   Q/W/E/R/T/V/H   pen / highlight / eraser / shape (R again cycles) / text / select / hand
+ *   1-9             color
+ *   [ ]             size of the active tool
+ *   Space (hold)    temporary hand (pan)
+ *   Delete/Backspace delete selection
+ *   Esc             finish text editing / clear selection
+ *   Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z   undo / redo
+ *   Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S
  */
-export function useKeyboardShortcuts(onOpenFile?: () => void, onSaveFile?: () => void) {
-  const {
-    cycleTool,
-    setColorByKey,
-    adjustStrokeWidth,
-    startPanning,
-    stopPanning,
-    activeTool,
-    popUndo,
-    popRedo,
-    pushHistory,
-    pushRedo,
-  } = useToolStore();
+export function useKeyboardShortcuts(actions: ShortcutActions) {
+  const ref = useRef(actions);
+  ref.current = actions;
 
-  const { getCanvas } = useAnnotationStore();
-  const { currentPage } = usePdfStore();
-
-  // ── Undo ────────────────────────────────────────────────────────────
-  const handleUndo = useCallback(async () => {
-    const canvas = getCanvas(currentPage);
-    if (!canvas) return;
-    const beforeState = popUndo(currentPage);
-    if (!beforeState) return;
-    // Push current state to redo BEFORE overwriting it
-    const currentState = JSON.stringify(canvas.toJSON());
-    pushRedo(currentPage, currentState);
-    await canvas.loadFromJSON(JSON.parse(beforeState));
-    // Re-apply selection mode after load
-    canvas.selection = activeTool === "select";
-    canvas.forEachObject((o) => {
-      o.selectable = activeTool === "select";
-      o.evented = activeTool === "select" || activeTool === "eraser";
-    });
-    canvas.renderAll();
-  }, [getCanvas, currentPage, popUndo, pushRedo, activeTool]);
-
-  // ── Redo ────────────────────────────────────────────────────────────
-  const handleRedo = useCallback(async () => {
-    const canvas = getCanvas(currentPage);
-    if (!canvas) return;
-    const nextState = popRedo(currentPage);
-    if (!nextState) return;
-    // Push current state to undo before overwriting
-    const currentState = JSON.stringify(canvas.toJSON());
-    pushHistory(currentPage, currentState);
-    await canvas.loadFromJSON(JSON.parse(nextState));
-    canvas.selection = activeTool === "select";
-    canvas.forEachObject((o) => {
-      o.selectable = activeTool === "select";
-      o.evented = activeTool === "select" || activeTool === "eraser";
-    });
-    canvas.renderAll();
-  }, [getCanvas, currentPage, popRedo, pushHistory, activeTool]);
-
-  // ── Delete selected objects ──────────────────────────────────────────
-  const handleDelete = useCallback(() => {
-    const canvas = getCanvas(currentPage);
-    if (!canvas) return;
-    const active = canvas.getActiveObjects();
-    if (!active.length) return;
-    const preJson = JSON.stringify(canvas.toJSON());
-    active.forEach((o) => canvas.remove(o));
-    canvas.discardActiveObject();
-    canvas.renderAll();
-    pushHistory(currentPage, preJson);
-  }, [getCanvas, currentPage, pushHistory]);
-
-  // ── keydown ─────────────────────────────────────────────────────────
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (document.activeElement?.tagName ?? "").toLowerCase();
-      // Don't intercept when typing in an input or contenteditable
-      if (tag === "input" || tag === "textarea" || (document.activeElement as HTMLElement)?.isContentEditable) return;
-
-      // Space — start panning
-      if (e.code === "Space" && !e.ctrlKey && !e.metaKey) {
-        e.preventDefault();
-        startPanning();
-        return;
-      }
-
-      // Ctrl+Z — undo
-      if (e.ctrlKey && !e.shiftKey && e.key === "z") {
-        e.preventDefault();
-        handleUndo();
-        return;
-      }
-
-      // Ctrl+Shift+Z — redo
-      if (e.ctrlKey && e.shiftKey && e.key === "z") {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-
-      // Ctrl+O — open file
-      if (e.ctrlKey && e.key === "o") {
-        e.preventDefault();
-        onOpenFile?.();
-        return;
-      }
-
-      // Ctrl+S — save file
-      if (e.ctrlKey && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        onSaveFile?.();
-        return;
-      }
-
-      // Don't handle other ctrl combos
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
       const key = e.key.toLowerCase();
+      const ctrl = e.ctrlKey || e.metaKey;
 
-      // Tool keys Q/W/E/R/T/V
-      if ("qwertv".includes(key) && key.length === 1) {
+      // File shortcuts work everywhere, even while typing
+      if (ctrl && key === "s") {
         e.preventDefault();
-        cycleTool(key);
+        (e.shiftKey ? ref.current.onSaveAs : ref.current.onSaveFile)?.();
+        return;
+      }
+      if (ctrl && key === "o") { e.preventDefault(); ref.current.onOpenFile?.(); return; }
+      if (ctrl && key === "n") { e.preventDefault(); ref.current.onNewNotebook?.(); return; }
+
+      if (key === "escape") {
+        for (const c of useAnnotationStore.getState().canvases.values()) {
+          const a = c.getActiveObject();
+          if (a instanceof IText && a.isEditing) a.exitEditing();
+          c.discardActiveObject();
+          c.requestRenderAll();
+        }
+        (document.activeElement as HTMLElement | null)?.blur?.();
         return;
       }
 
-      // Color palette 1-9
-      if (/^[1-9]$/.test(e.key)) {
+      if (isTypingTarget()) return;
+      const tools = useToolStore.getState();
+
+      if (e.code === "Space" && !ctrl) {
         e.preventDefault();
-        setColorByKey(e.key);
+        if (!e.repeat) tools.startPanning();
         return;
       }
+      if (ctrl && key === "z") { e.preventDefault(); (e.shiftKey ? redo : undo)(); return; }
+      if (ctrl && key === "y") { e.preventDefault(); redo(); return; }
+      if (ctrl || e.altKey) return;
 
-      // Stroke width [ and ]
-      if (e.key === "[") { e.preventDefault(); adjustStrokeWidth(-1); return; }
-      if (e.key === "]") { e.preventDefault(); adjustStrokeWidth(1); return; }
-
-      // Delete / Backspace — remove selected objects
+      if (key.length === 1 && "qwertvh".includes(key)) {
+        e.preventDefault();
+        tools.cycleTool(key);
+        return;
+      }
+      if (/^[1-9]$/.test(e.key)) { e.preventDefault(); tools.setColorByKey(e.key); return; }
+      if (e.key === "[") { e.preventDefault(); tools.adjustSize(-1); return; }
+      if (e.key === "]") { e.preventDefault(); tools.adjustSize(1); return; }
       if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        handleDelete();
+        if (deleteSelection()) e.preventDefault();
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") stopPanning();
+      if (e.code === "Space") useToolStore.getState().stopPanning();
     };
+    const onBlur = () => useToolStore.getState().stopPanning();
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
     };
-  }, [
-    cycleTool,
-    setColorByKey,
-    adjustStrokeWidth,
-    startPanning,
-    stopPanning,
-    handleUndo,
-    handleRedo,
-    handleDelete,
-    onOpenFile,
-    onSaveFile,
-  ]);
+  }, []);
 }
