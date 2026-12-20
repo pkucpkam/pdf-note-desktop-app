@@ -65,6 +65,7 @@ export const LINE_COLORS = [
   { label: "Xám", value: "#c8ccd4" },
   { label: "Xanh lá", value: "#a8d5b5" },
   { label: "Nâu", value: "#d8c3a5" },
+  { label: "Đỏ nhạt", value: "#efb3b3" },
   { label: "Trắng mờ", value: "#4a4f5c" },
 ];
 

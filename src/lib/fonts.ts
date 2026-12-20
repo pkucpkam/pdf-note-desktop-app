@@ -37,7 +37,7 @@ const CANDIDATES: FontOption[] = [
 
 const PROBE = "mmmmmmmmmmlli Ặặ Ưư Ơơ 1234567890";
 
-function isInstalled(family: string, ctx: CanvasRenderingContext2D): boolean {
+export function isInstalled(family: string, ctx: CanvasRenderingContext2D): boolean {
   const bases = ["monospace", "serif", "sans-serif"];
   return bases.some((base) => {
     ctx.font = `72px ${base}`;

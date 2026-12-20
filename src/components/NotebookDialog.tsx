@@ -12,6 +12,9 @@ import {
   type TemplateOptions,
   type PaperSize,
 } from "../lib/notebookTemplates";
+import { HanziPanel, HanziPreview, useParsedVocab } from "./HanziPanel";
+import { loadHanziState, saveHanziState, type HanziOptions } from "../lib/hanziSheet";
+import type { HanziWord } from "../lib/hanziParse";
 
 // ─── Live template preview ───────────────────────────────────────────
 const TemplatePreview: React.FC<{ opts: TemplateOptions; width: number; className?: string }> = ({
@@ -102,6 +105,8 @@ export interface NotebookDialogResult {
   opts: TemplateOptions;
   count: number;
   title: string;
+  /** Set when the user chose the Chinese writing-practice sheet */
+  hanzi?: { words: HanziWord[]; options: HanziOptions };
 }
 
 interface NotebookDialogProps {
@@ -127,6 +132,14 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Chinese practice sheet state
+  const [sheet, setSheet] = useState<"template" | "hanzi">(
+    () => (localStorage.getItem("lastSheet") === "hanzi" ? "hanzi" : "template")
+  );
+  const [hanzi, setHanzi] = useState(() => loadHanziState());
+  const parsed = useParsedVocab(hanzi.text);
+  const isHanzi = sheet === "hanzi";
+
   const patch = (p: Partial<TemplateOptions>) => setOpts((o) => ({ ...o, ...p }));
 
   useEffect(() => {
@@ -140,7 +153,17 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
     setError(null);
     try {
       saveLastTemplate(opts);
-      await onSubmit({ opts, count: Math.max(1, Math.min(500, count || 1)), title: title.trim() || "Ghi chú" });
+      localStorage.setItem("lastSheet", sheet);
+      if (isHanzi) {
+        saveHanziState(hanzi.options, hanzi.text);
+        if (!parsed.words.length) throw new Error("Chưa có từ nào — dán danh sách hoặc nhập file trước nhé.");
+      }
+      await onSubmit({
+        opts,
+        count: Math.max(1, Math.min(500, count || 1)),
+        title: title.trim() || "Ghi chú",
+        hanzi: isHanzi ? { words: parsed.words, options: hanzi.options } : undefined,
+      });
     } catch (err) {
       setError(String(err));
     } finally {
@@ -149,8 +172,8 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
     }
   };
 
-  const showSpacing = opts.kind !== "blank" && opts.kind !== "music";
-  const showMargin = opts.kind === "lined" || opts.kind === "grid";
+  const showSpacing = !isHanzi && opts.kind !== "blank" && opts.kind !== "music";
+  const showMargin = !isHanzi && (opts.kind === "lined" || opts.kind === "grid");
   const sizeValue: PaperSize | "match" = opts.customSize ? "match" : opts.paper;
 
   return (
@@ -175,14 +198,14 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
           <div className="flex-1 flex flex-col gap-5 min-w-0">
             <div>
               <Label>Mẫu giấy</Label>
-              <div className="grid grid-cols-6 gap-2">
+              <div className="grid grid-cols-7 gap-2">
                 {KINDS.map((k) => (
                   <button
                     key={k}
                     type="button"
-                    onClick={() => patch({ kind: k })}
+                    onClick={() => { patch({ kind: k }); setSheet("template"); }}
                     className={`flex flex-col items-center gap-1.5 p-1.5 rounded-lg cursor-pointer transition-all ${
-                      opts.kind === k ? "bg-accent-400/15 ring-2 ring-accent-400" : "hover:bg-white/5"
+                      !isHanzi && opts.kind === k ? "bg-accent-400/15 ring-2 ring-accent-400" : "hover:bg-white/5"
                     }`}
                   >
                     <TemplatePreview
@@ -190,13 +213,42 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
                       width={64}
                       className="rounded shadow-md"
                     />
-                    <span className={`text-[11px] ${opts.kind === k ? "text-accent-400 font-semibold" : "text-white/60"}`}>
+                    <span className={`text-[11px] ${!isHanzi && opts.kind === k ? "text-accent-400 font-semibold" : "text-white/60"}`}>
                       {TEMPLATE_LABELS[k]}
                     </span>
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setSheet("hanzi")}
+                  className={`flex flex-col items-center gap-1.5 p-1.5 rounded-lg cursor-pointer transition-all ${
+                    isHanzi ? "bg-accent-400/15 ring-2 ring-accent-400" : "hover:bg-white/5"
+                  }`}
+                >
+                  <div
+                    className="rounded shadow-md bg-white flex items-center justify-center text-[30px] leading-none text-[#1e1e2e]"
+                    style={{ width: 64, height: 90, fontFamily: '"KaiTi", "STKaiti", "SimSun", serif' }}
+                  >
+                    <span className="border border-[#efb3b3] w-11 h-11 flex items-center justify-center"
+                      style={{ backgroundImage: "linear-gradient(#efb3b3,#efb3b3),linear-gradient(#efb3b3,#efb3b3)", backgroundSize: "1px 100%,100% 1px", backgroundPosition: "center", backgroundRepeat: "no-repeat" }}>
+                      字
+                    </span>
+                  </div>
+                  <span className={`text-[11px] ${isHanzi ? "text-accent-400 font-semibold" : "text-white/60"}`}>Chép chữ Hán</span>
+                </button>
               </div>
             </div>
+
+            {isHanzi && (
+              <HanziPanel
+                text={hanzi.text}
+                onText={(text) => setHanzi((h) => ({ ...h, text }))}
+                options={hanzi.options}
+                onOptions={(options) => setHanzi((h) => ({ ...h, options }))}
+                paper={opts}
+                parsed={parsed}
+              />
+            )}
 
             <div className="grid grid-cols-2 gap-4">
               <div>
@@ -247,7 +299,7 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
                 <Label>Màu giấy</Label>
                 <Swatches value={opts.paperColor} options={PAPER_COLORS} onChange={(v) => patch({ paperColor: v })} />
               </div>
-              {opts.kind !== "blank" && (
+              {(isHanzi || opts.kind !== "blank") && (
                 <div>
                   <Label>Màu dòng kẻ</Label>
                   <Swatches value={opts.lineColor} options={LINE_COLORS} onChange={(v) => patch({ lineColor: v })} />
@@ -278,7 +330,7 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
                   />
                 </div>
               )}
-              <div>
+              {!isHanzi && <div>
                 <Label>Số trang</Label>
                 <input
                   type="number"
@@ -288,7 +340,7 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
                   onChange={(e) => setCount(Number(e.target.value))}
                   className="w-full px-3 py-1.5 rounded-lg bg-black/30 border border-white/10 text-sm text-white outline-none focus:border-accent-400"
                 />
-              </div>
+              </div>}
             </div>
           </div>
 
@@ -296,11 +348,21 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
           <div className="w-[260px] flex-shrink-0 flex flex-col items-center gap-2">
             <Label>Xem trước</Label>
             <div className="flex-1 flex items-center justify-center w-full rounded-xl bg-black/30 p-4">
-              <TemplatePreview
-                opts={opts}
-                width={opts.orientation === "landscape" && !opts.customSize ? 228 : 180}
-                className="rounded shadow-xl shadow-black/50"
-              />
+              {isHanzi ? (
+                <HanziPreview
+                  words={parsed.words}
+                  options={hanzi.options}
+                  paper={opts}
+                  title={mode === "create" ? title.trim() : undefined}
+                  width={opts.orientation === "landscape" && !opts.customSize ? 228 : 210}
+                />
+              ) : (
+                <TemplatePreview
+                  opts={opts}
+                  width={opts.orientation === "landscape" && !opts.customSize ? 228 : 180}
+                  className="rounded shadow-xl shadow-black/50"
+                />
+              )}
             </div>
           </div>
         </div>
@@ -322,7 +384,7 @@ const NotebookDialog: React.FC<NotebookDialogProps> = ({ mode, currentPageSize, 
             disabled={busy}
             className="px-5 py-2 rounded-lg text-sm font-semibold bg-accent-400 text-surface-950 hover:bg-accent-500 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
           >
-            {busy ? "Đang tạo…" : mode === "create" ? "Tạo sổ" : `Chèn ${count} trang`}
+            {busy ? "Đang tạo…" : mode === "create" ? (isHanzi ? `Tạo vở chép (${parsed.words.length} từ)` : "Tạo sổ") : isHanzi ? `Chèn ${parsed.words.length} từ` : `Chèn ${count} trang`}
           </button>
         </div>
       </div>

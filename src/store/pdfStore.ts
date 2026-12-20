@@ -62,11 +62,13 @@ function schedulePageUpdate(recentFileId: string, page: number) {
 /** Load bytes into pdf.js and measure every page (scale 1) */
 async function loadPdfjs(bytes: Uint8Array) {
   // pdf.js transfers (detaches) the buffer it is given — always pass a copy.
-  const doc = await pdfjsLib.getDocument({
+  const task = pdfjsLib.getDocument({
     data: bytes.slice(),
     disableRange: true,
     disableStream: true,
-  }).promise;
+  });
+  const doc = await task.promise;
+  loadingTasks.set(doc, task as unknown as { destroy: () => Promise<void> });
   const sizes = await Promise.all(
     Array.from({ length: doc.numPages }, async (_, i) => {
       const vp = (await doc.getPage(i + 1)).getViewport({ scale: 1 });
@@ -76,10 +78,22 @@ async function loadPdfjs(bytes: Uint8Array) {
   return { doc, sizes };
 }
 
-/** pdf.js 6 has destroy(); the bundled @types (v2) don't know about it */
+/**
+ * pdf.js 6 frees a document through its loading task (PDFDocumentProxy has
+ * no destroy()). Remember each document's task so we can release its worker.
+ * Never let cleanup throw: it runs right before opening the next file.
+ */
+const loadingTasks = new WeakMap<PDFDocumentProxy, { destroy: () => Promise<void> }>();
+
 function destroyDoc(doc: PDFDocumentProxy | null | undefined) {
   if (!doc) return;
-  (doc as unknown as { destroy: () => Promise<void> }).destroy().catch(() => {});
+  try {
+    const task = loadingTasks.get(doc);
+    loadingTasks.delete(doc);
+    task?.destroy().catch(() => {});
+  } catch (err) {
+    console.warn("[pdfStore] failed to free document", err);
+  }
 }
 
 let openToken = 0;

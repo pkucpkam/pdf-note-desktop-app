@@ -14,7 +14,8 @@ import { useToolHandlers } from "./hooks/useToolHandlers";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useRecentFiles } from "./hooks/useRecentFiles";
 import { createNotebookPdf } from "./lib/notebookTemplates";
-import { insertPagesAfter, deletePage } from "./lib/pageOps";
+import { insertPagesAfter, insertHanziAfter, deletePage } from "./lib/pageOps";
+import { createHanziPdf } from "./lib/hanziSheet";
 
 const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const zoom = (detail: number | "fit") => window.dispatchEvent(new CustomEvent("pdfnote:zoom", { detail }));
@@ -133,7 +134,7 @@ function AppInner() {
   }, [confirmDiscard]);
 
   const handleDialogSubmit = useCallback(
-    async ({ opts, count, title }: NotebookDialogResult) => {
+    async ({ opts, count, title, hanzi }: NotebookDialogResult) => {
       if (dialog?.kind === "create") {
         const safe = title.replace(/[\\/:*?"<>|]/g, "-");
         const chosen = await saveDialog({
@@ -142,18 +143,22 @@ function AppInner() {
         });
         if (!chosen) return;
         const path = chosen.toLowerCase().endsWith(".pdf") ? chosen : `${chosen}.pdf`;
-        const bytes = await createNotebookPdf(opts, count, title);
+        const bytes = hanzi
+          ? await createHanziPdf(hanzi.words, hanzi.options, opts, title)
+          : await createNotebookPdf(opts, count, title);
         await writeFile(path, bytes);
         setDialog(null);
         usePdfStore.getState().setDirty(false);
         await openPath(path);
-        toast.show(`Đã tạo sổ "${title}" (${count} trang)`);
+        toast.show(hanzi ? `Đã tạo vở chép ${hanzi.words.length} từ` : `Đã tạo sổ "${title}" (${count} trang)`);
       } else if (dialog?.kind === "insert") {
-        await insertPagesAfter(dialog.after, opts, count);
+        const added = hanzi
+          ? await insertHanziAfter(dialog.after, hanzi.words, hanzi.options, opts)
+          : (await insertPagesAfter(dialog.after, opts, count), count);
         setDialog(null);
         const target = dialog.after + 1;
         setTimeout(() => scrollToPageRef.current?.(target), 200);
-        toast.show(`Đã chèn ${count} trang — nhớ Ctrl+S để lưu`);
+        toast.show(`Đã chèn ${added} trang — nhớ Ctrl+S để lưu`);
       }
     },
     [dialog, openPath, toast]
