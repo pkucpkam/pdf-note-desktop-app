@@ -8,7 +8,8 @@ import {
   buildPenPath,
   buildHighlightPath,
   buildShape,
-  penOutline,
+  penStroke,
+  traceStroke,
   highlightPathData,
   HIGHLIGHT_OPACITY,
 } from "../utils/drawingUtils";
@@ -28,8 +29,11 @@ import {
  *     intercepts touches before they reach the canvas and turns them into
  *     scrolling / pinch-zoom, so a resting palm never leaves marks.
  *
- * Live previews are painted on fabric's top context (cheap); the final object
- * is added once on pointer-up. This keeps long strokes smooth.
+ * Live previews are painted on our own "ink" canvas layered above fabric's,
+ * created with `desynchronized: true` so strokes reach the screen without
+ * waiting for the compositor (lower latency — the ink stays under the tip).
+ * The final object is added once on pointer-up; the preview is only cleared
+ * after fabric has painted it, so there is no flash between the two.
  */
 
 type Pt = { x: number; y: number };
@@ -80,9 +84,12 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
   // ── Coordinates ──────────────────────────────────────────────────────
   // fabric caches the scene point per event, which is useless for coalesced
   // stylus samples — compute it ourselves (handles CSS zoom transforms too).
+  // The page can't move under the pen mid-stroke, so the rect is measured
+  // once per stroke instead of on every move.
+  let strokeRect: DOMRect | null = null;
   const toScene = (evs: PointerEvent[]): Pt[] => {
     const el = canvas.upperCanvasEl;
-    const rect = el.getBoundingClientRect();
+    const rect = strokeRect ?? el.getBoundingClientRect();
     const sx = canvas.width / (rect.width || 1);
     const sy = canvas.height / (rect.height || 1);
     const inv = util.invertTransform(canvas.viewportTransform);
@@ -95,6 +102,46 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
   const samples = (e: PointerEvent): PointerEvent[] => {
     const co = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
     return co.length ? co : [e];
+  };
+
+  // ── Delegated ink trail (Windows / WebView2) ─────────────────────────
+  // What makes native note apps feel glued to the pen: the OS compositor
+  // draws a short ink segment from the last point we rendered to where the
+  // pen is *right now*, at display refresh rate, bypassing our frame. In
+  // WebView2 (Chromium) this is exposed as `navigator.ink`. Feature-detected:
+  // where it's missing we fall back to OS-predicted points.
+  type InkPresenter = {
+    updateInkTrailStartPoint: (e: PointerEvent, style: { color: string; diameter: number }) => void;
+  };
+  let presenter: InkPresenter | null = null;
+  const inkApi = (navigator as unknown as {
+    ink?: { requestPresenter: (o: { presentationArea: Element }) => Promise<InkPresenter> };
+  }).ink;
+  inkApi
+    ?.requestPresenter({ presentationArea: canvas.upperCanvasEl })
+    .then((p) => { presenter = p; })
+    .catch(() => { presenter = null; });
+
+  /** Hand the OS the stroke's current tip so it can extend it until our next frame */
+  const extendInkTrail = (e: PointerEvent, color: string, strokeWidth: number, simulate: boolean, pressure: number) => {
+    if (!presenter || !e.isTrusted) return;
+    const rect = strokeRect ?? canvas.upperCanvasEl.getBoundingClientRect();
+    const cssScale = rect.width / (canvas.width || 1);
+    // Mirrors perfect-freehand's width at this pressure (see penStroke)
+    const thinning = simulate ? 0.45 : 0.6;
+    const size = strokeWidth * 2.2 * (1 - thinning * (1 - 2 * pressure));
+    const diameter = Math.max(1, size * (canvas.getZoom() || 1) * cssScale);
+    try {
+      presenter.updateInkTrailStartPoint(e, { color, diameter });
+    } catch {
+      presenter = null; // e.g. a color the API rejects — stop trying
+    }
+  };
+
+  /** OS-predicted next samples: drawn in the preview only, to hide latency */
+  const predicted = (e: PointerEvent): PointerEvent[] => {
+    const pr = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
+    return pr.slice(0, 2);
   };
 
   const pressureOf = (ev: PointerEvent) =>
@@ -118,16 +165,45 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
     return t;
   };
 
-  // ── Top-context preview helpers ──────────────────────────────────────
-  const clearTop = () => canvas.clearContext(canvas.contextTop);
+  // ── Ink layer (live previews) ────────────────────────────────────────
+  const ink = document.createElement("canvas");
+  ink.style.cssText = "position:absolute;left:0;top:0;pointer-events:none;";
+  canvas.wrapperEl.appendChild(ink);
+  const inkCtx =
+    (ink.getContext("2d", { desynchronized: true }) as CanvasRenderingContext2D | null) ??
+    ink.getContext("2d")!;
+
+  const syncInk = () => {
+    const r = canvas.getRetinaScaling();
+    const w = Math.round(canvas.width * r);
+    const h = Math.round(canvas.height * r);
+    if (ink.width !== w || ink.height !== h) {
+      ink.width = w;
+      ink.height = h;
+      ink.style.width = `${canvas.width}px`;
+      ink.style.height = `${canvas.height}px`;
+    }
+    return r;
+  };
+
+  let clearAfterRender = false;
+  const clearTop = () => {
+    clearAfterRender = false;
+    inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+    inkCtx.clearRect(0, 0, ink.width, ink.height);
+  };
   const drawTop = (fn: (ctx: CanvasRenderingContext2D) => void) => {
-    const ctx = canvas.contextTop;
+    const r = syncInk();
     clearTop();
-    ctx.save();
     const v = canvas.viewportTransform;
-    ctx.transform(v[0], v[1], v[2], v[3], v[4], v[5]);
-    fn(ctx);
-    ctx.restore();
+    inkCtx.setTransform(r, 0, 0, r, 0, 0);
+    inkCtx.transform(v[0], v[1], v[2], v[3], v[4], v[5]);
+    fn(inkCtx);
+    inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+  };
+  // Drop the preview only once the committed stroke is on the lower canvas.
+  const onAfterRender = (opt: { ctx: CanvasRenderingContext2D }) => {
+    if (clearAfterRender && !session && opt.ctx === canvas.getContext()) clearTop();
   };
 
   const eraserRadius = () => tools().eraserSize / 2 / (canvas.getZoom() || 1);
@@ -189,6 +265,7 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
     const tool = effectiveTool(e);
     const pe = e as PointerEvent;
     const id = isPointer(e) ? pe.pointerId : 1;
+    strokeRect = canvas.upperCanvasEl.getBoundingClientRect();
     const [p] = toScene([pe]);
 
     switch (tool) {
@@ -212,6 +289,7 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
         session = { kind: "shape", id, start: p, end: p, shift: pe.shiftKey };
         break;
       case "text":
+        strokeRect = null;
         if (opt.target instanceof IText || suppressTextCreate) return;
         createText(p);
         break;
@@ -251,10 +329,22 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
     if (s.kind === "pen") {
       const evs = samples(e);
       toScene(evs).forEach((p, i) => s.points.push([p.x, p.y, pressureOf(evs[i])]));
-      const { points, simulate } = s;
+      // With a delegated ink trail the OS covers the gap to the pen far more
+      // accurately than prediction, which can overshoot at corners.
+      const pr = presenter ? [] : predicted(e);
+      let pts = s.points;
+      if (pr.length) {
+        const lastP = s.points[s.points.length - 1][2];
+        pts = s.points.concat(toScene(pr).map((p) => [p.x, p.y, lastP]));
+      }
       const { color, strokeWidth } = tools();
-      const d = penOutline(points, strokeWidth, simulate, false);
-      if (d) drawTop((ctx) => { ctx.fillStyle = color; ctx.fill(new Path2D(d)); });
+      const outline = penStroke(pts, strokeWidth, s.simulate);
+      drawTop((ctx) => {
+        ctx.fillStyle = color;
+        traceStroke(ctx, outline);
+        ctx.fill();
+      });
+      if (isPointer(e)) extendInkTrail(e, color, strokeWidth, s.simulate, s.simulate ? 0.5 : pressureOf(e));
     } else if (s.kind === "highlight") {
       const pts = toScene(samples(e));
       if (e.shiftKey) {
@@ -307,7 +397,7 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
 
     const s = session;
     session = null;
-    clearTop();
+    strokeRect = null;
     const { color, strokeWidth, highlightWidth, shapeType } = tools();
 
     if (s.kind === "pen") {
@@ -318,13 +408,23 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
       // Pen/highlight/shape only preview on the top layer, so the canvas is
       // untouched until now: snapshot here instead of at pen-down (no lag).
       const before = serializeCanvas(canvas);
+      // Repaint the preview without prediction, exactly as the final path
+      const outline = penStroke(s.points, strokeWidth, s.simulate);
+      drawTop((ctx) => {
+        ctx.fillStyle = color;
+        traceStroke(ctx, outline);
+        ctx.fill();
+      });
       canvas.add(buildPenPath(s.points, strokeWidth, color, s.simulate));
+      clearAfterRender = true;
       record(before);
     } else if (s.kind === "highlight") {
       const before = serializeCanvas(canvas);
       canvas.add(buildHighlightPath(s.points, highlightWidth, tools().highlightColor));
+      clearAfterRender = true;
       record(before);
     } else if (s.kind === "eraser") {
+      clearTop();
       if (s.changed) record(s.before);
       if (tools().activeTool === "eraser") drawEraserCursor(s.last);
     } else if (s.kind === "shape") {
@@ -332,14 +432,18 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
       if (Math.abs(s.end.x - s.start.x) > minDist || Math.abs(s.end.y - s.start.y) > minDist) {
         const before = serializeCanvas(canvas);
         canvas.add(buildShape(s.start.x, s.start.y, s.end.x, s.end.y, shapeType as ShapeType, color, strokeWidth, s.shift, false));
+        clearAfterRender = true;
         record(before);
+      } else {
+        clearTop();
       }
     }
     canvas.requestRenderAll();
   };
 
   const onLeave = () => {
-    if (!session) clearTop();
+    // (a lifted pen/finger also "leaves": keep the preview until fabric paints)
+    if (!session && !clearAfterRender) clearTop();
   };
 
   // ── Interactivity of new objects follows the current tool ───────────
@@ -397,6 +501,7 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
     ["mouse:down", onDown],
     ["mouse:move", onMove],
     ["mouse:up", onUp],
+    ["after:render", onAfterRender],
     ["object:added", onAdded],
     ["text:editing:entered", onEditEnter],
     ["text:editing:exited", onEditExit],
@@ -410,6 +515,7 @@ export function attachInteraction(canvas: FabricCanvas, pageNumber: number): () 
 
   return () => {
     el.removeEventListener("pointerleave", onLeave);
+    ink.remove();
     for (const [ev, fn] of handlers) canvas.off(ev as any, fn);
   };
 }

@@ -7,45 +7,67 @@ import type { ShapeType } from "../store/toolStore";
 /**
  * Convert perfect-freehand's output (array of [x, y] outline points)
  * to an SVG path string using quadratic bezier curves for smoothness.
+ * Two decimals: coordinates are in PDF points, so one decimal would show up
+ * as a visible wobble on the outline at high zoom.
  */
 export function svgPathFromStroke(stroke: number[][]): string {
   if (stroke.length < 2) return "";
+  const f = (n: number) => n.toFixed(2);
   const [first, ...rest] = stroke;
-  const parts: string[] = [
-    `M ${first[0].toFixed(1)} ${first[1].toFixed(1)}`,
-  ];
+  const parts: string[] = [`M ${f(first[0])} ${f(first[1])}`];
   for (let i = 0; i < rest.length - 1; i++) {
     const [x0, y0] = rest[i];
     const [x1, y1] = rest[i + 1];
-    parts.push(
-      `Q ${x0.toFixed(1)} ${y0.toFixed(1)} ${((x0 + x1) / 2).toFixed(1)} ${((y0 + y1) / 2).toFixed(1)}`
-    );
+    parts.push(`Q ${f(x0)} ${f(y0)} ${f((x0 + x1) / 2)} ${f((y0 + y1) / 2)}`);
   }
   const last = rest[rest.length - 1];
-  parts.push(`L ${last[0].toFixed(1)} ${last[1].toFixed(1)} Z`);
+  parts.push(`L ${f(last[0])} ${f(last[1])} Z`);
   return parts.join(" ");
+}
+
+/**
+ * Same curve as `svgPathFromStroke`, traced straight onto a 2D context — the
+ * live preview skips building and re-parsing an SVG string on every move.
+ */
+export function traceStroke(ctx: CanvasRenderingContext2D, stroke: number[][]): void {
+  if (stroke.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(stroke[0][0], stroke[0][1]);
+  for (let i = 1; i < stroke.length - 1; i++) {
+    const [x0, y0] = stroke[i];
+    const [x1, y1] = stroke[i + 1];
+    ctx.quadraticCurveTo(x0, y0, (x0 + x1) / 2, (y0 + y1) / 2);
+  }
+  const last = stroke[stroke.length - 1];
+  ctx.lineTo(last[0], last[1]);
+  ctx.closePath();
 }
 
 // ─── Pen outline (perfect-freehand, variable width) ──────────────────
 /**
  * Points are [x, y, pressure]. With a stylus we use the real pressure; with a
  * mouse/finger (`simulate = true`) perfect-freehand derives it from velocity.
+ *
+ * `streamline` is kept low: it pulls the ink behind the pen tip, which is what
+ * makes ink feel "detached" from the hand — and on short strokes the lag is
+ * most of the stroke. The stylus' own samples are already smooth.
+ *
+ * The preview and the final path use the exact same options (incl.
+ * `last: true`), so nothing jumps when the pen lifts.
  */
-export function penOutline(
-  points: number[][],
-  size: number,
-  simulate: boolean,
-  last: boolean
-): string {
-  const outline = getStroke(points, {
+export function penStroke(points: number[][], size: number, simulate: boolean): number[][] {
+  return getStroke(points, {
     size: size * 2.2,
     thinning: simulate ? 0.45 : 0.6,
-    smoothing: 0.55,
-    streamline: simulate ? 0.5 : 0.35,
+    smoothing: 0.5,
+    streamline: simulate ? 0.32 : 0.18,
     simulatePressure: simulate,
-    last,
+    last: true,
   });
-  return svgPathFromStroke(outline);
+}
+
+export function penOutline(points: number[][], size: number, simulate: boolean): string {
+  return svgPathFromStroke(penStroke(points, size, simulate));
 }
 
 export function buildPenPath(
@@ -54,7 +76,7 @@ export function buildPenPath(
   color: string,
   simulate: boolean
 ): Path {
-  const d = penOutline(points, size, simulate, true) || "M 0 0";
+  const d = penOutline(points, size, simulate) || "M 0 0";
   return new Path(d, {
     fill: color,
     stroke: "",
@@ -73,7 +95,7 @@ export function highlightPathData(points: number[][]): string {
     return `M ${x.toFixed(1)} ${y.toFixed(1)} L ${(x + 0.1).toFixed(1)} ${y.toFixed(1)}`;
   }
   return points
-    .map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`)
+    .map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`)
     .join(" ");
 }
 

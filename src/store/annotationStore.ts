@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import type { Canvas as FabricCanvas } from "fabric";
+import { Path, Rect, Ellipse, Line, version as fabricVersion } from "fabric";
+import type { Canvas as FabricCanvas, FabricObject } from "fabric";
 import { useHistoryStore } from "./historyStore";
 import { usePdfStore } from "./pdfStore";
 import { applyCanvasMode } from "../lib/canvasMode";
@@ -46,8 +47,39 @@ interface AnnotationStore {
 
 const canvasVersion = new WeakMap<FabricCanvas, number>();
 
+/**
+ * Per-object JSON cache. A page snapshot is taken before every stroke (for
+ * undo), and re-stringifying hundreds of ink paths each time made every
+ * pen-up hitch — worst when writing many short strokes. Ink/shape objects are
+ * immutable except for their transform & paint, so their JSON is reused until
+ * that signature changes. Text is always serialized fresh.
+ */
+const objJson = new WeakMap<FabricObject, { sig: string; json: string }>();
+
+function objSignature(o: FabricObject): string {
+  return [
+    o.left, o.top, o.width, o.height, o.scaleX, o.scaleY, o.angle, o.skewX, o.skewY,
+    o.flipX, o.flipY, o.originX, o.originY, o.opacity, o.visible,
+    o.fill, o.stroke, o.strokeWidth,
+  ].join("|");
+}
+
+function serializeObject(o: FabricObject): string {
+  const cacheable =
+    (o instanceof Path || o instanceof Rect || o instanceof Ellipse || o instanceof Line) &&
+    !o.clipPath && typeof o.fill !== "object" && typeof o.stroke !== "object";
+  if (!cacheable) return JSON.stringify(o.toObject());
+  const sig = objSignature(o);
+  const hit = objJson.get(o);
+  if (hit && hit.sig === sig) return hit.json;
+  const json = JSON.stringify(o.toObject());
+  objJson.set(o, { sig, json });
+  return json;
+}
+
 export function serializeCanvas(canvas: FabricCanvas): string {
-  return JSON.stringify(canvas.toJSON());
+  const objects = canvas.getObjects().filter((o) => !o.excludeFromExport);
+  return `{"version":${JSON.stringify(fabricVersion)},"objects":[${objects.map(serializeObject).join(",")}]}`;
 }
 
 const EMPTY_PAGE = JSON.stringify({ version: "6", objects: [] });
